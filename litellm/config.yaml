@@ -3,6 +3,10 @@ model_list:
     litellm_params:
       model: ollama_chat/qwen2.5:0.5b
       api_base: http://ollama:11434
+    # Для учёта расходов по условному тарифу раскомментируйте следующие три строки.
+    # model_info:
+    #   input_cost_per_token: 0.000001   # $1 за миллион входных токенов
+    #   output_cost_per_token: 0.000002  # $2 за миллион выходных токенов
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
