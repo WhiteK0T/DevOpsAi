@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.secrets/
+certs/
+.letsencrypt/
+backups/
+*.key
+*.pem
+*.dump
+__pycache__/

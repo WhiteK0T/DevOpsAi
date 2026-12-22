@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --login && $1 != --limits ) ]]; then
+    echo "Использование: $0 [--login|--limits]" >&2
+    exit 2
+fi
+
+host=$(sed -n 's/^PUBLIC_HOST=//p' .env)
+port=$(sed -n 's/^HTTPS_PORT=//p' .env)
+ip=$(sed -n 's/^LISTEN_IP=//p' .env)
+cert_dir=$(sed -n 's/^CERT_DIR=//p' .env)
+if [[ $ip == 0.0.0.0 ]]; then ip=127.0.0.1; fi
+base="https://$host:$port"
+tmp=$(mktemp -d)
+body="$tmp/body"
+trap 'rm -f "$body" "$body.login"; rmdir "$tmp"' EXIT
+
+check() {
+    local expected=$1 path=$2 key=${3:-} status
+    shift 3
+    local headers="Content-Type: application/json"
+    if [[ -n $key ]]; then
+        headers+=$'\n'"Authorization: Bearer $key"
+    fi
+    status=$(curl --silent --show-error --max-time 120 --noproxy '*' \
+        --cacert "$cert_dir/fullchain.pem" --resolve "$host:$port:$ip" \
+        --header @- --output "$body" --write-out '%{http_code}' \
+        "$@" "$base$path" <<< "$headers")
+    if [[ $status != "$expected" ]]; then
+        echo "$path — ожидался HTTP $expected, получен $status" >&2
+        exit 1
+    fi
+    echo "$path — HTTP $status"
+}
+
+check 200 / ''
+for path in /ui /key/generate /team/list /health /docs /openapi.json; do
+    check 404 "$path" ''
+done
+check 401 /v1/models ''
+prompt='{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"Say hello!"}],"stream":false,"max_tokens":12}'
+for team in team-a team-b; do
+    echo "$team"
+    key=$(<".secrets/$team.key")
+    check 200 /v1/models "$key"
+    jq -e 'any(.data[]; .id == "qwen2.5:0.5b")' "$body" >/dev/null
+    check 200 /v1/chat/completions "$key" --data-binary "$prompt"
+    jq -e '.choices[0].message.content | length > 0' "$body" >/dev/null
+    if [[ ${1:-} == --limits ]]; then
+        if [[ $team == team-a ]]; then limit=5; else limit=20; fi
+        short=$(jq -c '.max_tokens=1' <<< "$prompt")
+        for ((i=2; i<=limit; i++)); do
+            check 200 /v1/chat/completions "$key" --data-binary "$short"
+        done
+        check 429 /v1/chat/completions "$key" --data-binary "$short"
+    fi
+done
+
+# Проверяем весь путь через Open WebUI с исходным паролем администратора.
+if [[ ${1:-} == --login ]]; then
+    docker compose config --format json | jq -c '.services["open-webui"].environment |
+        {email: .WEBUI_ADMIN_EMAIL, password: .WEBUI_ADMIN_PASSWORD}' > "$body.login"
+    check 200 /api/v1/auths/signin '' --data-binary "@$body.login"
+    token=$(jq -er '.token' "$body")
+    check 200 /api/chat/completions "$token" --data-binary "$prompt"
+    jq -e '.choices[0].message.content | length > 0' "$body" >/dev/null
+fi
+echo "Проверки пройдены"

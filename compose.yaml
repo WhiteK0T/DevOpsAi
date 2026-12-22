@@ -1,0 +1,127 @@
+services:
+  nginx:
+    image: nginx:1.30.9-alpine
+    restart: unless-stopped
+    environment:
+      CERTBOT_PROFILE: ${COMPOSE_PROFILES:-}
+    ports:
+      - "${LISTEN_IP:-127.0.0.1}:${HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/watch-cert.sh:/docker-entrypoint.d/40-watch-cert.sh:ro
+      # Ссылки Certbot из live ведут в ../../archive/<домен>.
+      - ${CERT_DIR:-./certs}:/etc/letsencrypt/live/site:ro
+      - ${CERT_ARCHIVE:-./certs}:/etc/letsencrypt/archive/${PUBLIC_HOST:?}:ro
+    depends_on:
+      open-webui:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+    networks: [frontend]
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.14.3-slim
+    restart: unless-stopped
+    environment:
+      WEBUI_AUTH: "true"
+      ENABLE_SIGNUP: "false"
+      WEBUI_ADMIN_EMAIL: ${WEBUI_ADMIN_EMAIL:?}
+      WEBUI_ADMIN_PASSWORD: ${WEBUI_ADMIN_PASSWORD:?}
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?}
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_OPENAI_API: "true"
+      OPENAI_API_BASE_URLS: http://litellm:4000/v1
+      OPENAI_API_KEYS: ${WEBUI_API_KEY:?}
+      OFFLINE_MODE: "true"
+    volumes:
+      - webui_data:/app/backend/data
+    depends_on:
+      litellm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks: [frontend]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.114.2
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+    environment:
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:?}@postgres:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?}
+      LITELLM_LOCAL_MODEL_COST_MAP: "true"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/readiness', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks: [frontend, database, inference]
+
+  postgres:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - postgres18_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "litellm", "-d", "litellm"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    networks: [database]
+
+  ollama:
+    image: ollama/ollama:0.40.25
+    restart: unless-stopped
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks: [inference]
+
+  certbot:
+    image: certbot/certbot:v5.12.1
+    profiles: [certbot]
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/renew.sh"]
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?}
+    ports:
+      - "80:80"
+    volumes:
+      - ./scripts/renew.sh:/renew.sh:ro
+      - ./.letsencrypt:/etc/letsencrypt
+    networks: [acme]
+
+networks:
+  frontend:
+  database:
+    internal: true
+  inference:
+  acme:
+
+volumes:
+  webui_data:
+  postgres18_data:
+  ollama_data:

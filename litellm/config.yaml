@@ -1,0 +1,13 @@
+model_list:
+  - model_name: qwen2.5:0.5b
+    litellm_params:
+      model: ollama_chat/qwen2.5:0.5b
+      api_base: http://ollama:11434
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+
+litellm_settings:
+  telemetry: false
+  drop_params: true
