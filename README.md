@@ -20,7 +20,7 @@ cp -n .env.example .env
 
 **На VPS** откройте `.env` и замените пять строк по одному из примеров ниже. В `PUBLIC_HOST` укажите IP или домен без `https://` и порта. `LISTEN_IP=0.0.0.0` открывает порт на всех IPv4-интерфейсах сервера.
 
-**При первом запуске оставьте пароли и ключи пустыми.** Скрипт заполнит их автоматически. Если хотите использовать свою почту для входа в чат, укажите её в `WEBUI_ADMIN_EMAIL` до запуска.
+**Для установки с нуля оставьте пароли и ключи пустыми.** Скрипт заполнит их автоматически. Для входа со своей почтой укажите её в `WEBUI_ADMIN_EMAIL` до запуска.
 
 <details>
 <summary>Полный пример .env для локального запуска</summary>
@@ -35,6 +35,7 @@ CERT_DIR=./certs
 CERT_ARCHIVE=
 COMPOSE_PROFILES=
 
+POSTGRES_ADMIN_PASSWORD=
 POSTGRES_PASSWORD=
 LITELLM_MASTER_KEY=
 LITELLM_SALT_KEY=
@@ -74,6 +75,8 @@ ACME_EMAIL=ops@example.org
 
 ## Первый запуск
 
+**Если есть бэкап**, сначала [восстановите данные](#бэкап-и-восстановление). При обычном запуске установщик создаст пустую базу.
+
 ```bash
 ./install.sh
 docker compose ps
@@ -90,7 +93,8 @@ docker compose ps
 ./scripts/init-env.sh
 ./scripts/tls.sh
 
-# LiteLLM запустится вместе с PostgreSQL и Ollama
+# Запустить PostgreSQL и создать роль и базу приложения
+./scripts/init-db.sh
 docker compose up -d --wait --wait-timeout 240 litellm
 docker compose exec -T ollama ollama pull qwen2.5:0.5b
 ./scripts/keys.sh init
@@ -111,7 +115,8 @@ docker compose exec -T nginx nginx -t
 | Администратор Open WebUI | `WEBUI_ADMIN_EMAIL` и начальный `WEBUI_ADMIN_PASSWORD` в `.env` |
 | Сессии чата и служебный ключ LiteLLM | `WEBUI_SECRET_KEY` и `WEBUI_API_KEY` в `.env` |
 | Управление LiteLLM и шифрование настроек | `LITELLM_MASTER_KEY` и `LITELLM_SALT_KEY` в `.env` |
-| PostgreSQL, роль и база `litellm` | `POSTGRES_PASSWORD` в `.env` |
+| Администратор PostgreSQL `postgres` | `POSTGRES_ADMIN_PASSWORD` в `.env` |
+| Владелец базы `litellm` без прав суперпользователя | `POSTGRES_PASSWORD` в `.env` |
 | team-a, 5 запросов в минуту | `.secrets/team-a.key` |
 | team-b, 20 запросов в минуту | `.secrets/team-b.key` |
 | Закрытый ключ TLS | `privkey.pem` в `CERT_DIR` |
@@ -125,21 +130,56 @@ docker compose exec -T nginx nginx -t
 
 ## Бэкап и восстановление
 
-`backup.sh` сохраняет дамп PostgreSQL и архив данных Open WebUI в `backups/`. На время архивации чат останавливается. Храните копии `.env`, `.secrets/` и сертификатов отдельно от бэкапа.
-
 ```bash
 ./scripts/backup.sh
 backup=$(ls -d backups/*Z | tail -1)
 ./scripts/restore.sh "$backup" --check
 ```
 
-`--check` проверяет контрольные суммы, восстанавливает дамп во временную БД и проверяет целостность SQLite.
+Копия содержит базу LiteLLM (`litellm.dump`), роль владельца (`role.sql`), данные чата (`webui.tar.gz`) и `SHA256SUMS`. На время архивации чат останавливается. `--check` восстанавливает базу в пустом контейнере PostgreSQL, проверяет вход под `litellm` и целостность SQLite.
 
-Если база `litellm` удалена, а PostgreSQL и роль `litellm` сохранились, восстановите её из выбранной копии.
+Храните копию вне VPS. Отдельно сохраните `.env`, `.secrets/` и сертификаты. В копии нет паролей PostgreSQL и их хешей.
+
+При восстановлении скрипт создаёт роль `litellm` с паролем из переменной окружения `POSTGRES_PASSWORD` или из `.env`. Существующую роль он не изменяет, существующую базу не перезаписывает. Повторно отзовите ключи, отозванные после даты копии.
+
+### Новый VPS
+
+После [подготовки сервера](#подготовка-на-ubuntu) перенесите в каталог проекта копию, исходный `.env` и `.secrets/`. Обновите адрес и настройки TLS. Оба пароля PostgreSQL можно оставить пустыми для генерации новых. Укажите дату своей копии.
 
 ```bash
+backup=backups/20261222T120000Z
+./scripts/init-env.sh
 ./scripts/restore.sh "$backup" --db
+./scripts/restore.sh "$backup" --webui
+./install.sh
 ./scripts/test.sh
 ```
 
-После восстановления повторно отзовите ключи, отозванные после даты бэкапа. Для восстановления чата остановите Open WebUI и выполните `./scripts/restore.sh "$backup" --webui` с пустым томом и исходным `WEBUI_SECRET_KEY`.
+`--webui` требует остановленного Open WebUI, пустого тома и прежнего `WEBUI_SECRET_KEY`.
+
+### Удалена база или весь PostgreSQL в Compose
+
+Если данные чата остались, достаточно `--db`. Скрипт поднимет PostgreSQL даже с пустым томом, восстановит роль и базу и запустит LiteLLM.
+
+```bash
+./scripts/restore.sh backups/20261222T120000Z --db
+./scripts/test.sh
+```
+
+<details>
+<summary>Переход с прежнего тома postgres18_data</summary>
+
+Сделайте бэкап до обновления. После обновления выполните `./scripts/init-env.sh`, восстановите базу через `--db` и запустите `./install.sh`. Новый кластер использует том `postgres18_cluster`. Для старой копии без `role.sql` скрипт создаст владельца без прав суперпользователя.
+
+</details>
+
+### Отдельный PostgreSQL без Docker
+
+Из копии достаточно `litellm.dump`, `role.sql` и `SHA256SUMS`. Нужны клиентские утилиты PostgreSQL 18 и доступ администратора к базе `postgres` через `.pgpass` или `PGPASSWORD`. Пример для восстановления без старого `.env` на локальном сервере.
+
+```bash
+read -rsp 'Новый пароль litellm: ' POSTGRES_PASSWORD
+export POSTGRES_PASSWORD
+PGHOST=localhost PGUSER=postgres ./scripts/restore.sh backups/20261222T120000Z --external-db
+unset POSTGRES_PASSWORD
+```

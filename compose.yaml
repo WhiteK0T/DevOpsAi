@@ -74,13 +74,13 @@ services:
     image: postgres:18.7-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: litellm
-      POSTGRES_USER: litellm
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?}
     volumes:
-      - postgres18_data:/var/lib/postgresql
+      - postgres18_cluster:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "litellm", "-d", "litellm"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
       interval: 5s
       timeout: 4s
       retries: 12
@@ -123,5 +123,5 @@ networks:
 
 volumes:
   webui_data:
-  postgres18_data:
+  postgres18_cluster:
   ollama_data:

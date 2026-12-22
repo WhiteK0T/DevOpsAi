@@ -16,6 +16,11 @@ generate() {
     fi
 }
 
+# В старых установках был один пароль для сервера и приложения.
+if ! grep -q '^POSTGRES_ADMIN_PASSWORD=' .env; then
+    printf '\nPOSTGRES_ADMIN_PASSWORD=\n' >> .env
+fi
+generate POSTGRES_ADMIN_PASSWORD
 generate POSTGRES_PASSWORD
 generate LITELLM_MASTER_KEY sk-
 generate LITELLM_SALT_KEY sk-

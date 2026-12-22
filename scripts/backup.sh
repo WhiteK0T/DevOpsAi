@@ -8,6 +8,20 @@ dest="backups/$(date -u +%Y%m%dT%H%M%SZ)"
 tmp="$dest.partial"
 mkdir "$tmp"
 
+# pg_dump не сохраняет роли кластера. Берём только атрибуты роли приложения.
+docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d postgres \
+    > "$tmp/role.sql" <<'SQL'
+SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS %s CONNECTION LIMIT %s%s;',
+    rolname, CASE WHEN rolinherit THEN 'INHERIT' ELSE 'NOINHERIT' END, rolconnlimit,
+    CASE WHEN rolvaliduntil IS NULL THEN '' ELSE format(' VALID UNTIL %L', rolvaliduntil) END)
+FROM pg_roles
+WHERE rolname = 'litellm' AND rolcanlogin
+    AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls);
+SQL
+if [[ ! -s $tmp/role.sql ]]; then
+    echo "Роль litellm отсутствует или имеет неожиданные привилегии." >&2
+    exit 1
+fi
 docker compose exec -T postgres pg_dump -U litellm -Fc litellm > "$tmp/litellm.dump"
 
 # Пока архивируем SQLite и файлы, останавливаем только чат.
@@ -27,6 +41,6 @@ docker compose run --rm --no-deps -T --entrypoint tar open-webui \
 resume
 trap - EXIT
 
-(cd "$tmp" && sha256sum litellm.dump webui.tar.gz > SHA256SUMS)
+(cd "$tmp" && sha256sum role.sql litellm.dump webui.tar.gz > SHA256SUMS)
 mv -T "$tmp" "$dest"
 echo "Резервная копия сохранена в $dest"
