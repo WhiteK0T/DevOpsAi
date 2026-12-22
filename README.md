@@ -13,7 +13,7 @@ API-клиент ─ HTTPS ► Nginx ── /v1/ ──────────�
 
 Чат ходит только в LiteLLM со служебным ключом. У LiteLLM нет опубликованных портов, админка и управление ключами доступны только внутри сети. К сети PostgreSQL подключены только база и LiteLLM. Ollama доступна шлюзу в отдельной сети. Данные этих сервисов и чата живут в именованных томах.
 
-Для [официального образа PostgreSQL 18](https://hub.docker.com/_/postgres#pgdata) том `postgres18_data` смонтирован в `/var/lib/postgresql`. Сам кластер находится в подкаталоге `18/docker`. При переходе с PostgreSQL 17 данные нужно перенести в новый том через `pg_dump` и `pg_restore`.
+Для [официального образа PostgreSQL 18](https://hub.docker.com/_/postgres#pgdata) том `postgres18_data` смонтирован в `/var/lib/postgresql`. Сам кластер находится в подкаталоге `18/docker`.
 
 ## Запуск
 
