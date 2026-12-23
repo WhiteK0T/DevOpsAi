@@ -86,15 +86,12 @@ docker compose ps
 Адрес чата появится в конце установки. Для входа возьмите `WEBUI_ADMIN_EMAIL` и `WEBUI_ADMIN_PASSWORD` из `.env`. Регистрация закрыта, пользователей добавляет администратор.
 
 <details>
-<summary>Первый запуск вручную без install.sh</summary>
+<summary>Первый запуск вручную через Docker Compose</summary>
+
+Флаг `--prepare` проверяет Docker, заполняет `.env`, настраивает TLS и запускает PostgreSQL с ролью и базой `litellm`. Остальные сервисы запустите вручную.
 
 ```bash
-./scripts/docker.sh
-./scripts/init-env.sh
-./scripts/tls.sh
-
-# Запустить PostgreSQL и создать роль и базу приложения
-./scripts/init-db.sh
+./install.sh --prepare
 docker compose up -d --wait --wait-timeout 240 litellm
 docker compose exec -T ollama ollama pull qwen2.5:0.5b
 ./scripts/keys.sh init
@@ -107,6 +104,8 @@ docker compose exec -T nginx nginx -t
 </details>
 
 **Повторный запуск** — `docker compose up -d --wait`. Для остановки с сохранением данных используйте `docker compose down` без флага `-v`.
+
+Для проверки скриптов без запуска контейнеров выполните `bats tests`. Понадобится [Bats](https://github.com/bats-core/bats-core).
 
 ## Учётные записи и ключи
 
@@ -136,12 +135,12 @@ docker compose exec -T nginx nginx -t
 Для проверки создайте команду `team-c`, выберите пункт `1`, введите `2` и подтвердите выдачу. Выполните три запроса подряд.
 
 ```bash
-for i in 1 2 3; do ./scripts/check-key.sh team-c; done  # 200, 200, 429
+for i in 1 2 3; do ./scripts/keys.sh check team-c; done  # 200, 200, 429
 ./scripts/keys.sh revoke team-c
-./scripts/check-key.sh team-c           # HTTP 401
+./scripts/keys.sh check team-c           # HTTP 401
 ```
 
-Каждая проверка отправляет один запрос модели. Скрипт читает `.secrets/team-c.key`, после отзыва — `.secrets/team-c.revoked`. Для скрытого ввода ключа из админки запустите `./scripts/check-key.sh` без аргументов. При исчерпании бюджета скрипт покажет `HTTP 422 — бюджет исчерпан`.
+Каждая проверка отправляет один запрос модели. Скрипт читает `.secrets/team-c.key`, после отзыва — `.secrets/team-c.revoked`. Для скрытого ввода ключа из админки запустите `./scripts/keys.sh check` без имени команды. При исчерпании бюджета скрипт покажет `HTTP 422 — бюджет исчерпан`.
 
 <details>
 <summary>Выдать или удалить ключ вручную в админке LiteLLM</summary>
@@ -165,7 +164,7 @@ ssh -N -L 127.0.0.1:4000:IP_КОНТЕЙНЕРА:4000 user@vps
 3. **Optional Settings → Rate Limit Settings → Requests per minute Limit (RPM)**. Укажите `2`, нажмите **Create Key** и сразу скопируйте ключ. Он показывается один раз.
 4. Для отзыва откройте **Virtual Keys**, нажмите имя ключа в столбце **Key**, затем **⋯ → Delete key**. Введите имя ключа для подтверждения и нажмите **Delete**.
 
-Админка не меняет файлы в `.secrets/`. Для демонстрации выполните `./scripts/check-key.sh team-a` до удаления ключа (HTTP 200) и после (HTTP 401). Проверьте, что `./scripts/check-key.sh team-b` по-прежнему возвращает HTTP 200.
+Админка не меняет файлы в `.secrets/`. Для демонстрации выполните `./scripts/keys.sh check team-a` до удаления ключа (HTTP 200) и после (HTTP 401). Проверьте, что `./scripts/keys.sh check team-b` по-прежнему возвращает HTTP 200.
 
 </details>
 
@@ -191,7 +190,7 @@ backup=$(ls -d backups/*Z | tail -1)
 
 ```bash
 backup=backups/20261222T120000Z
-./scripts/init-env.sh
+./install.sh --init-env
 ./scripts/restore.sh "$backup" --db
 ./scripts/restore.sh "$backup" --webui
 ./install.sh
@@ -212,7 +211,7 @@ backup=backups/20261222T120000Z
 <details>
 <summary>Переход с прежнего тома postgres18_data</summary>
 
-Сделайте бэкап до обновления. После обновления выполните `./scripts/init-env.sh`, восстановите базу через `--db` и запустите `./install.sh`. Новый кластер использует том `postgres18_cluster`. Для старой копии без `role.sql` скрипт создаст владельца без прав суперпользователя.
+Сделайте бэкап до обновления. После обновления выполните `./install.sh --init-env`, восстановите базу через `--db` и запустите `./install.sh`. Новый кластер использует том `postgres18_cluster`. Для старой копии без `role.sql` скрипт создаст владельца без прав суперпользователя.
 
 </details>
 
