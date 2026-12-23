@@ -48,7 +48,7 @@ sudo apt-get update && sudo apt-get install -y ${missing[*]}"
 # Проверяет наличие файлов, которые нужны для запуска и обслуживания стенда.
 is_project() {
     local file
-    for file in install.sh compose.yaml compose.domain.yaml .env.example litellm/config.yaml \
+    for file in install.sh compose.yaml compose.domain.yaml compose.low-memory.yaml .env.example litellm/config.yaml \
                 nginx/{default.conf,http.conf.template,bootstrap.conf,watch-cert.sh} \
                 scripts/{keys.py,keys.sh,postgres.sh,renew.sh} \
                 scripts/{backup.sh,restore.sh,test.sh} mcp/{Dockerfile,requirements.txt,connect.py} \
@@ -189,7 +189,7 @@ init_env() {
     # Дополняем .env существующего стенда при обновлении.
     local setting uid=$EUID
     for setting in MCP_DATA_DIR=./data MCP_AUTO_CONNECT=true MCP_TOKEN= MCP_UID= \
-                   COMPOSE_FILE=compose.yaml CERTBOT_UID=; do
+                   COMPOSE_FILE=compose.yaml CERTBOT_UID= LOW_MEMORY=false; do
         if ! grep -q "^${setting%%=*}=" .env; then printf '\n%s\n' "$setting" >> .env; fi
     done
     generate MCP_TOKEN
@@ -205,8 +205,23 @@ init_env() {
     if valid_domain "$(value PUBLIC_HOST)"; then
         files+=:compose.domain.yaml
     fi
+    case $(value LOW_MEMORY) in
+        true) files+=:compose.low-memory.yaml ;;
+        false) ;;
+        *) fail "Задайте LOW_MEMORY=true или false в .env." ;;
+    esac
     sed -i "s|^COMPOSE_FILE=.*|COMPOSE_FILE=$files|" .env
     docker compose config --quiet
+}
+
+# Проверяет ресурсы до запуска контейнеров. Настройка swap выполняется отдельно
+# от установщика, а тяжёлый исходный образ Ollama для этого режима на VPS не нужен.
+check_low_memory() {
+    [[ $(value LOW_MEMORY) == true ]] || return 0
+    docker image inspect devopsai-ollama-cpu:0.40.25 >/dev/null 2>&1 ||
+        fail "Загрузите devopsai-ollama-cpu:0.40.25 по инструкции LOW-MEMORY.md."
+    awk '/^SwapTotal:/ {ok = ($2 > 0)} END {exit !ok}' /proc/meminfo ||
+        fail "LOW_MEMORY=true требует активного swap. См. LOW-MEMORY.md."
 }
 
 # Даже один файл или битая ссылка в каталоге блокирует выпуск новой пары поверх старой.
@@ -411,6 +426,7 @@ select_project
 if [[ ${1:-} == --download-only ]]; then exit 0; fi
 init_env
 if [[ ${1:-} == --init-env ]]; then exit 0; fi
+check_low_memory
 prepare_tls
 prepare_db
 if [[ ${1:-} == --prepare ]]; then exit 0; fi

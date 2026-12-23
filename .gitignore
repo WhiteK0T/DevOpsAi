@@ -5,6 +5,7 @@
 certs/
 .letsencrypt/
 backups/
+.artifacts/
 *.key
 *.pem
 *.dump

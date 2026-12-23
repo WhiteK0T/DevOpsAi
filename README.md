@@ -8,6 +8,8 @@
 
 Установите [Docker с плагином Compose](https://github.com/WhiteK0T/docker-install). Для загрузки нужен `curl`. Если его нет, выполните `sudo apt-get update && sudo apt-get install -y curl ca-certificates`. При нехватке других утилит установщик выведет команду для Ubuntu. Пакеты он сам не устанавливает.
 
+**Для VPS с 1 vCPU и 2 ГиБ RAM** начните с [экономного режима](LOW-MEMORY.md). Он включается отдельно для каждого стенда через `LOW_MEMORY=true`.
+
 **Если переносите стенд из бэкапа, начните с [восстановления на новом VPS](#новый-vps).** Обычная установка создаёт пустую базу.
 
 Для нового стенда выполните одну команду. Git не требуется.
@@ -65,6 +67,7 @@ CERT_ARCHIVE=
 COMPOSE_FILE=compose.yaml
 COMPOSE_PROFILES=
 CERTBOT_UID=
+LOW_MEMORY=false
 
 POSTGRES_ADMIN_PASSWORD=
 POSTGRES_PASSWORD=
@@ -107,7 +110,7 @@ TLS_MODE=letsencrypt
 ACME_EMAIL=ops@example.org
 ```
 
-Установщик добавит [compose.domain.yaml](compose.domain.yaml) в `COMPOSE_FILE` в `.env`. Дальше достаточно обычного `docker compose up -d`. Локально и на VPS с IP используется только [compose.yaml](compose.yaml).
+Установщик добавит [compose.domain.yaml](compose.domain.yaml) в `COMPOSE_FILE` в `.env`. Дальше достаточно обычного `docker compose up -d`. Локально и на VPS с IP порт 80 остаётся свободным для других сервисов.
 
 При первом выпуске Nginx временно обслуживает [HTTP](nginx/http.conf.template). Certbot записывает файл проверки в общую папку `.letsencrypt/webroot`. После выпуска тот же сервис Nginx принимает HTTPS на порту 443. Для обычных HTTP-запросов он возвращает 308 с сохранением пути и параметров. В API сразу используйте HTTPS, чтобы не передать ключ по HTTP.
 

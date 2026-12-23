@@ -10,9 +10,11 @@
 setup() {
     local root="$BATS_TEST_DIRNAME/.."
     cd "$BATS_TEST_TMPDIR" || return 1
-    cp "$root"/{install.sh,.env.example,compose.yaml,compose.domain.yaml} .
+    cp "$root"/{install.sh,.env.example,compose.yaml,compose.domain.yaml,compose.low-memory.yaml} .
     # Не используем реальные сертификаты и конфигурацию Certbot машины с тестами.
     sed -i "s|/etc/letsencrypt|$PWD/system/letsencrypt|g" install.sh
+    sed -i "s|/proc/meminfo|$PWD/meminfo|g" install.sh
+    echo 'SwapTotal: 0 kB' > meminfo
     cp -R "$root/nginx" "$root/litellm" .
     mkdir -p mcp/app data
     cp "$root"/mcp/{Dockerfile,requirements.txt,connect.py} mcp/
@@ -44,6 +46,7 @@ MOCK
 case "$*" in
     "compose version") [[ -z ${NO_COMPOSE:-} ]] ;;
     info) [[ -z ${NO_DAEMON:-} ]] ;;
+    "image inspect devopsai-ollama-cpu:0.40.25") [[ -z ${NO_CPU_IMAGE:-} ]] ;;
     "compose config --quiet") ;;
     "compose up -d --no-deps --wait --wait-timeout 60 nginx")
         [[ $NGINX_SITE == bootstrap.conf && -d .letsencrypt/webroot ]] || exit 99
@@ -88,7 +91,7 @@ MOCK
 # только один файл. Установщик должен получить все остальные файлы из архива.
 standalone() {
     tar -czf main.tar.gz --transform='s|^|DevOpsAi-main/|' \
-        install.sh compose.yaml compose.domain.yaml .env.example nginx litellm scripts mcp data
+        install.sh compose.yaml compose.domain.yaml compose.low-memory.yaml .env.example nginx litellm scripts mcp data
     mkdir launch
     cp install.sh launch/install-devopsai.sh
     cd launch || return 1
@@ -171,7 +174,7 @@ standalone() {
     echo test-only > .env
     standalone
     tar -czf ../main.tar.gz --transform='s|^|DevOpsAi-main/|' -C .. \
-        install.sh compose.yaml compose.domain.yaml .env.example .env nginx litellm scripts mcp data
+        install.sh compose.yaml compose.domain.yaml compose.low-memory.yaml .env.example .env nginx litellm scripts mcp data
     run bash install-devopsai.sh --download-only <<< ''
     [ "$status" -ne 0 ]
     [[ "$output" == *"локальные настройки"* ]]
@@ -315,6 +318,67 @@ standalone() {
     grep -qx POSTGRES_PASSWORD=old-value .env
     grep -Eq '^POSTGRES_ADMIN_PASSWORD=[0-9a-f]{64}$' .env
     [[ "$output" != *"old-value"* ]]
+}
+
+@test "Обычному стенду не нужны swap и CPU-образ, даже при обновлении старого .env" {
+    sed '/^LOW_MEMORY=/d' .env.example > .env
+    NO_CPU_IMAGE=1 run ./install.sh
+    [ "$status" -eq 0 ]
+    grep -Fxq 'LOW_MEMORY=false' .env
+    grep -Fxq 'COMPOSE_FILE=compose.yaml' .env
+    [ -e services-started ]
+}
+
+@test "LOW_MEMORY проверяет значение, наличие образа и swap до старта контейнеров" {
+    sed 's/^LOW_MEMORY=.*/LOW_MEMORY=typo/' .env.example > .env
+    run ./install.sh
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"LOW_MEMORY=true или false"* ]]
+    sed -i 's/^LOW_MEMORY=.*/LOW_MEMORY=true/' .env
+    NO_CPU_IMAGE=1 run ./install.sh --prepare
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"devopsai-ollama-cpu"* ]]
+    run ./install.sh
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"активного swap"* ]]
+    [ ! -e certs ]
+    [ ! -e postgres-started ]
+    [ ! -e services-started ]
+    echo 'SwapTotal: 3145724 kB' > meminfo
+    run ./install.sh
+    [ "$status" -eq 0 ]
+    grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.low-memory.yaml' .env
+    [ -e services-started ]
+}
+
+@test "Лимиты и CPU-образ включаются только по флагу, домен и профиль Certbot сохраняются" {
+    local cli
+    cli=$(PATH="${PATH#*:}" command -v docker) || skip "Нет клиента Docker"
+    "$cli" compose version >/dev/null 2>&1 || skip "Нет плагина Compose"
+    run ./install.sh --prepare <<< $'3\nchat.example.test\nops@example.test'
+    [ "$status" -eq 0 ]
+    sha256sum .letsencrypt/live/chat.example.test/*.pem > previous
+    sed -i 's/^LOW_MEMORY=.*/LOW_MEMORY=true/' .env
+    echo 'SwapTotal: 3145724 kB' > meminfo
+    run ./install.sh --prepare
+    [ "$status" -eq 0 ]
+    grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml:compose.low-memory.yaml' .env
+    "$cli" compose config --format json | jq -e '
+        .services as $s |
+        ($s.certbot != null) and ([$s.nginx.ports[].published] | sort) == ["443", "80"] and
+        $s.ollama.image == "devopsai-ollama-cpu:0.40.25" and $s.ollama.pull_policy == "never" and
+        $s.ollama.environment.OLLAMA_NO_CLOUD == "1" and $s.ollama.environment.LLAMA_ARG_THREADS == "1" and
+        $s.ollama.environment.OLLAMA_CONTEXT_LENGTH == "2048" and
+        ([$s.ollama, $s.litellm, $s.postgres, $s.mcp, $s["open-webui"], $s.nginx] |
+         all(.[]; (.mem_limit | tonumber) > 0 and (.memswap_limit | tonumber) > (.mem_limit | tonumber)) and
+         (map(.mem_limit | tonumber) | add) == 1600 * 1048576)'
+    sed -i 's/^LOW_MEMORY=.*/LOW_MEMORY=false/' .env
+    NO_CPU_IMAGE=1 run ./install.sh --prepare
+    [ "$status" -eq 0 ]
+    grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml' .env
+    "$cli" compose config --format json | jq -e '
+        .services.ollama.image == "ollama/ollama:0.40.25" and .services.litellm.mem_limit == null'
+    sha256sum --check previous
 }
 
 @test "Чужой сертификат не заменяется при несовпадении имени хоста" {

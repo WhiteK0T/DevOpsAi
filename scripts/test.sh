@@ -48,7 +48,8 @@ check() {
 check 200 / ''
 # На доменном VPS проверяем редирект без ключей и исключение для проверки HTTP-01.
 # curl не следует за редиректом, чтобы можно было сверить код и полный адрес.
-if [[ $(sed -n 's/^COMPOSE_FILE=//p' .env) == compose.yaml:compose.domain.yaml ]]; then
+files=$(sed -n 's/^COMPOSE_FILE=//p' .env)
+if [[ :$files: == *:compose.domain.yaml:* ]]; then
     address="http://$host"
     options=(--silent --show-error --noproxy '*' --max-time 10 --resolve "$host:80:$ip" --output /dev/null)
     path='/check/path?one=1&two=2'
