@@ -50,7 +50,8 @@ is_project() {
     local file
     for file in install.sh compose.yaml .env.example litellm/config.yaml \
                 nginx/{default.conf,watch-cert.sh} scripts/{keys.py,keys.sh,postgres.sh,renew.sh} \
-                scripts/{backup.sh,restore.sh,test.sh}; do
+                scripts/{backup.sh,restore.sh,test.sh} mcp/{Dockerfile,requirements.txt,connect.py} \
+                mcp/app/{server,tools,documents}.py; do
         [[ -s $1/$file && -f $1/$file ]] || return 1
     done
 }
@@ -78,6 +79,7 @@ download_project() (
     umask 022
     tar -xzf "$tmp/main.tar.gz" -C "$tmp/project" --strip-components=1 --no-same-owner --no-same-permissions
     is_project "$tmp/project" || fail "В архиве отсутствуют обязательные файлы DevOpsAi."
+    [[ -d $tmp/project/data ]] || fail "В архиве нет каталога data с документами MCP."
     # Секреты и сертификаты создаются на сервере или переносятся владельцем стенда.
     if [[ -e $tmp/project/.env || -e $tmp/project/.secrets || -e $tmp/project/certs ||
           -e $tmp/project/.letsencrypt || -n $(find "$tmp/project" -type l -print -quit) ]]; then
@@ -183,6 +185,18 @@ init_env() {
     generate WEBUI_SECRET_KEY
     generate WEBUI_ADMIN_PASSWORD
     generate WEBUI_API_KEY sk-
+    # Добавляем настройки MCP и в существующий стенд, сохраняя введённые значения.
+    local setting uid=$EUID
+    for setting in MCP_DATA_DIR=./data MCP_AUTO_CONNECT=true MCP_TOKEN= MCP_UID=; do
+        if ! grep -q "^${setting%%=*}=" .env; then printf '\n%s\n' "$setting" >> .env; fi
+    done
+    generate MCP_TOKEN
+    if (( uid == 0 )); then uid=65534; fi
+    sed -i "s/^MCP_UID=$/MCP_UID=$uid/" .env
+    case ${MCP_AUTO_CONNECT:-$(value MCP_AUTO_CONNECT)} in
+        true|false) ;;
+        *) fail "Задайте MCP_AUTO_CONNECT=true или false." ;;
+    esac
     docker compose config --quiet
 }
 
@@ -302,6 +316,16 @@ prepare_db() {
     fi
 }
 
+# Вызывает API Open WebUI из контейнера чата. Секрет передаётся через окружение.
+connect_mcp() {
+    if [[ ${MCP_AUTO_CONNECT:-$(value MCP_AUTO_CONNECT)} == false ]]; then
+        echo "Ручное подключение MCP описано в mcp/README.md."
+        return
+    fi
+    MCP_TOKEN="${MCP_TOKEN:-$(value MCP_TOKEN)}" \
+        docker compose exec -T -e MCP_TOKEN open-webui python - < mcp/connect.py
+}
+
 # Дожидается готовности LiteLLM и Ollama, загружает недостающую модель и
 # регистрирует ключи до запуска Open WebUI. В конце проверяет конфигурацию Nginx.
 start_services() {
@@ -312,6 +336,7 @@ start_services() {
     scripts/keys.sh init
     docker compose up -d --wait --wait-timeout 240
     docker compose exec -T nginx nginx -t
+    connect_mcp
 
     echo "Чат доступен по адресу https://$(value PUBLIC_HOST):$(value HTTPS_PORT)/"
     echo "Администратор указан в .env, ключи команд находятся в .secrets/."

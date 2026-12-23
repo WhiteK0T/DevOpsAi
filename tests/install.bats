@@ -12,6 +12,10 @@ setup() {
     cd "$BATS_TEST_TMPDIR" || return 1
     cp "$root/install.sh" "$root/.env.example" "$root/compose.yaml" .
     cp -R "$root/nginx" "$root/litellm" .
+    mkdir -p mcp/app data
+    cp "$root"/mcp/{Dockerfile,requirements.txt,connect.py} mcp/
+    cp "$root"/mcp/app/*.py mcp/app/
+    echo '# Заметка' > data/test.md
     mkdir scripts
     cp "$root"/scripts/*.{sh,py} scripts/
     mkdir bin
@@ -62,6 +66,8 @@ case "$*" in
     "compose exec -T litellm python -c "*' webui') cat >/dev/null ;;
     "compose exec -T litellm python -c "*' init team-'*) echo "sk-test-${!#}" ;;
     "compose exec -T nginx nginx -t") touch nginx-tested ;;
+    "compose exec -T -e MCP_TOKEN open-webui python -")
+        [[ -n ${MCP_TOKEN:-} ]] && grep -q 'def merge_connection' && touch mcp-connected ;;
     *) exit 99 ;;
 esac
 MOCK
@@ -72,7 +78,7 @@ MOCK
 # только один файл. Установщик должен получить все остальные файлы из архива.
 standalone() {
     tar -czf main.tar.gz --transform='s|^|DevOpsAi-main/|' \
-        install.sh compose.yaml .env.example nginx litellm scripts
+        install.sh compose.yaml .env.example nginx litellm scripts mcp data
     mkdir launch
     cp install.sh launch/install-devopsai.sh
     cd launch || return 1
@@ -85,6 +91,8 @@ standalone() {
     [ "$(stat -c %a DevOpsAi)" = 700 ]
     [ "$(stat -c %a DevOpsAi/litellm/config.yaml)" = 644 ]
     [ -x DevOpsAi/scripts/keys.sh ]
+    [ -s DevOpsAi/data/test.md ]
+    [ -e DevOpsAi/mcp-connected ]
     [ -e DevOpsAi/nginx-tested ]
     grep -Fxq 'LISTEN_IP=127.0.0.1' DevOpsAi/.env
     grep -Fxq 'HTTPS_PORT=8443' DevOpsAi/.env
@@ -151,7 +159,7 @@ standalone() {
     echo test-only > .env
     standalone
     tar -czf ../main.tar.gz --transform='s|^|DevOpsAi-main/|' -C .. \
-        install.sh compose.yaml .env.example .env nginx litellm scripts
+        install.sh compose.yaml .env.example .env nginx litellm scripts mcp data
     run bash install-devopsai.sh --download-only <<< ''
     [ "$status" -ne 0 ]
     [[ "$output" == *"локальные настройки"* ]]
@@ -247,11 +255,43 @@ standalone() {
     [ -s .secrets/team-b.key ]
     [ "$(stat -c %a .secrets/team-a.key)" = 600 ]
     [ -e nginx-tested ]
+    [ -e mcp-connected ]
+    grep -Eq '^MCP_TOKEN=[a-f0-9]{64}$' .env
     [ ! -e model-pulled ]
     sha256sum .env certs/*.pem .secrets/*.key > previous
     run ./install.sh
     [ "$status" -eq 0 ]
     sha256sum --check previous
+}
+
+@test "Ручной режим не меняет интеграции Open WebUI и сохраняет выбранную папку" {
+    sed -e 's/^MCP_AUTO_CONNECT=.*/MCP_AUTO_CONNECT=false/' \
+        -e 's|^MCP_DATA_DIR=.*|MCP_DATA_DIR=/srv/notes|' .env.example > .env
+    run ./install.sh
+    [ "$status" -eq 0 ]
+    [ ! -e mcp-connected ]
+    grep -Fxq 'MCP_DATA_DIR=/srv/notes' .env
+    grep -Eq '^MCP_TOKEN=[a-f0-9]{64}$' .env
+}
+
+@test "Опечатка в MCP_AUTO_CONNECT останавливает запуск до изменения подключений" {
+    sed 's/^MCP_AUTO_CONNECT=.*/MCP_AUTO_CONNECT=flase/' .env.example > .env
+    run ./install.sh
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"MCP_AUTO_CONNECT=true или false"* ]]
+    [ ! -e services-started ]
+    [ ! -e mcp-connected ]
+}
+
+@test "При обновлении старого .env установщик добавляет настройки MCP" {
+    sed '/^MCP_/d' .env.example > .env
+    run ./install.sh --init-env
+    [ "$status" -eq 0 ]
+    grep -Fxq 'MCP_AUTO_CONNECT=true' .env
+    grep -Fxq 'MCP_DATA_DIR=./data' .env
+    grep -Eq '^MCP_TOKEN=[a-f0-9]{64}$' .env
+    grep -Eq '^MCP_UID=[1-9][0-9]*$' .env
+    [ ! -e mcp-connected ]
 }
 
 @test "В старом .env сохраняется пароль приложения и добавляется администратор" {

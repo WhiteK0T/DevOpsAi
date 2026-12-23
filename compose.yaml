@@ -44,7 +44,40 @@ services:
       timeout: 5s
       retries: 12
       start_period: 60s
-    networks: [frontend]
+    networks: [frontend, documents]
+
+  mcp:
+    build: ./mcp
+    restart: unless-stopped
+    user: "${MCP_UID:-65534}:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      MCP_TOKEN: ${MCP_TOKEN:?Запустите ./install.sh --init-env}
+      MCP_DATA_DIR: /data
+    volumes:
+      - type: bind
+        source: ${MCP_DATA_DIR:-./data}
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+      # Для показа нового инструмента достаточно перезапустить только mcp.
+      - ./mcp/app:/service/app:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, urllib.request as u
+          request = u.Request('http://127.0.0.1:8000/health', headers={'Authorization': 'Bearer ' + os.environ['MCP_TOKEN']})
+          u.urlopen(request, timeout=3).close()
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [documents]
 
   litellm:
     image: ghcr.io/berriai/litellm:v1.114.2
@@ -116,6 +149,8 @@ services:
 
 networks:
   frontend:
+  documents:
+    internal: true
   database:
     internal: true
   inference:

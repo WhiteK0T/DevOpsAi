@@ -2,6 +2,8 @@
 
 [Nginx](nginx/default.conf) принимает HTTPS-запросы к чату Open WebUI (`/`) и API LiteLLM (`/v1/`). Оба используют локальную модель `qwen2.5:0.5b` в Ollama. PostgreSQL 18 и админка LiteLLM доступны только внутри сети Docker.
 
+[MCP-сервер «Документы»](mcp/README.md) позволяет искать и читать семь заметок в формате Markdown из [data/](data/). После установки «Документы» включены по умолчанию в новых чатах с `qwen2.5:0.5b`. Права на модель сохраняются.
+
 ## Установка на Ubuntu
 
 Установите [Docker с плагином Compose](https://github.com/WhiteK0T/docker-install). Для загрузки нужен `curl`. Если его нет, выполните `sudo apt-get update && sudo apt-get install -y curl ca-certificates`. При нехватке других утилит установщик выведет команду для Ubuntu. Пакеты он сам не устанавливает.
@@ -70,6 +72,11 @@ WEBUI_SECRET_KEY=
 WEBUI_ADMIN_EMAIL=admin@example.com
 WEBUI_ADMIN_PASSWORD=
 WEBUI_API_KEY=
+
+MCP_DATA_DIR=./data
+MCP_AUTO_CONNECT=true
+MCP_TOKEN=
+MCP_UID=
 ```
 
 </details>
@@ -102,6 +109,8 @@ ACME_EMAIL=ops@example.org
 
 После правки `.env` выполните `./install.sh` или запустите сервисы вручную.
 
+Установщик подключит «Документы» к Open WebUI и привяжет их к Qwen. Для [настройки через админку](mcp/README.md#ручное-подключение) задайте `MCP_AUTO_CONNECT=false`. Для своих заметок укажите существующий каталог в `MCP_DATA_DIR`.
+
 <details>
 <summary>Первый запуск вручную через Docker Compose</summary>
 
@@ -118,6 +127,8 @@ docker compose exec -T nginx nginx -t
 ./scripts/test.sh --login
 ```
 
+При первом ручном запуске [подключите «Документы» в админке](mcp/README.md#ручное-подключение). Команда `docker compose up` сама не меняет настройки Open WebUI.
+
 </details>
 
 **Повторный запуск** — `docker compose up -d --wait`. Для остановки с сохранением данных используйте `docker compose down` без флага `-v`.
@@ -130,6 +141,7 @@ docker compose exec -T nginx nginx -t
 |---|---|
 | Администратор Open WebUI | `WEBUI_ADMIN_EMAIL` и начальный `WEBUI_ADMIN_PASSWORD` в `.env` |
 | Сессии чата и служебный ключ LiteLLM | `WEBUI_SECRET_KEY` и `WEBUI_API_KEY` в `.env` |
+| Доступ Open WebUI к «Документам» | `MCP_TOKEN` в `.env` и в настройках подключения Open WebUI |
 | Управление LiteLLM и шифрование настроек | `LITELLM_MASTER_KEY` и `LITELLM_SALT_KEY` в `.env` |
 | Администратор PostgreSQL `postgres` | `POSTGRES_ADMIN_PASSWORD` в `.env` |
 | Владелец базы `litellm` без прав суперпользователя | `POSTGRES_PASSWORD` в `.env` |
@@ -197,7 +209,7 @@ backup=$(ls -d backups/*Z | tail -1)
 
 Копия содержит базу LiteLLM (`litellm.dump`), роль владельца (`role.sql`), данные чата (`webui.tar.gz`) и `SHA256SUMS`. На время архивации чат останавливается. `--check` восстанавливает базу в пустом контейнере PostgreSQL, проверяет вход под `litellm` и целостность SQLite.
 
-Храните копию вне VPS. Отдельно сохраните `.env`, `.secrets/` и сертификаты. В копии нет паролей PostgreSQL и их хешей.
+Храните копию вне VPS. Данные Open WebUI включают токен подключения MCP. Отдельно сохраните `.env`, `.secrets/`, сертификаты и собственные документы из `MCP_DATA_DIR`. В копии нет паролей PostgreSQL и их хешей.
 
 При восстановлении скрипт создаёт роль `litellm` с паролем из переменной окружения `POSTGRES_PASSWORD` или из `.env`. Существующую роль он не изменяет, существующую базу не перезаписывает. Повторно отзовите ключи, отозванные после даты копии.
 

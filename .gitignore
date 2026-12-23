@@ -9,3 +9,5 @@ backups/
 *.pem
 *.dump
 __pycache__/
+.pytest_cache/
+.venv/
