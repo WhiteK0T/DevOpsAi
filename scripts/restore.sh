@@ -1,4 +1,16 @@
 #!/usr/bin/env bash
+# Проверяет резервную копию или восстанавливает выбранную часть стенда.
+# Из корня проекта укажите каталог копии и один режим.
+#   ./scripts/restore.sh backups/20261222T120000Z --check        — проверить PostgreSQL и SQLite
+#   ./scripts/restore.sh backups/20261222T120000Z --db           — восстановить базу в Compose
+#   ./scripts/restore.sh backups/20261222T120000Z --external-db  — восстановить через утилиты хоста
+#   ./scripts/restore.sh backups/20261222T120000Z --webui        — распаковать данные чата
+#
+# Для --db и --external-db база litellm должна отсутствовать. Для создания роли
+# задайте POSTGRES_PASSWORD в окружении или .env. Для внешнего сервера укажите
+# параметры подключения администратора через libpq, например PGHOST и PGUSER.
+# Для --webui нужны остановленный чат, пустой том и исходный WEBUI_SECRET_KEY.
+
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,6 +43,8 @@ fi
     done
 )
 
+# Создаёт базу с именем из первого аргумента, загружает дамп одной транзакцией
+# и проверяет, что роль litellm может прочитать таблицу ключей.
 restore_db() {
     ensure_role "$role_file"
     pg createdb --template=template0 --encoding=UTF8 --owner=litellm "$1"
@@ -60,6 +74,7 @@ case $2 in
         PGPASSWORD="$test_password" docker exec -e PGPASSWORD "$check_container" \
             psql -X -w -h 127.0.0.1 -U litellm -d litellm -v ON_ERROR_STOP=1 \
             -c 'SELECT current_user, current_database();'
+        # Проверяем SQLite в отдельном временном каталоге внутри контейнера Open WebUI.
         docker compose run --rm --no-deps -T --entrypoint python open-webui -c '
 import sqlite3, sys, tarfile, tempfile
 with tempfile.TemporaryDirectory() as path:
@@ -82,6 +97,8 @@ with tempfile.TemporaryDirectory() as path:
             echo "База litellm уже существует. Данные не изменены." >&2
             exit 1
         fi
+        # Даём базе рабочее имя только после проверки. При ошибке до переименования
+        # обработчик EXIT удалит временную базу.
         staged="litellm_restore_$(date +%s)_$$"
         restore_db "$staged"
         if ! $external_db; then docker compose stop litellm; fi

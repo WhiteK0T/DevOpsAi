@@ -1,5 +1,12 @@
 #!/usr/bin/env bats
+# Проверяет команду keys.sh check с действующими, отозванными и ограниченными ключами.
+# Вместо сетевых запросов тестовая версия curl возвращает заранее заданные ответы.
+# Запуск из корня проекта с установленными Bats и jq.
+#   bats tests/keys.bats
+#   bats tests              — запустить все тесты
 
+# Готовит для каждого теста отдельный каталог с копией keys.sh, примером .env
+# и подменой curl, которая позволяет проверить запрос без обращения к сети.
 setup() {
     local root="$BATS_TEST_DIRNAME/.."
     cd "$BATS_TEST_TMPDIR" || return 1
@@ -9,6 +16,7 @@ setup() {
     export PATH="$PWD/bin:$PATH"
     cat > bin/curl <<'MOCK'
 #!/usr/bin/env bash
+# Вызывается из keys.sh check и выбирает HTTP-ответ по тестовому ключу из stdin.
 touch requested
 # Ключ передаётся только в заголовке через stdin.
 [[ "$*" != *"sk-test"* && "$*" == *"--header @-"* ]] || exit 98

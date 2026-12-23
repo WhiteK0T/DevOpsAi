@@ -1,18 +1,30 @@
 #!/usr/bin/env bash
+# Управляет виртуальными ключами LiteLLM и проверяет доступ через HTTPS.
+# Запускайте из корня проекта при работающем стенде.
+#   ./scripts/keys.sh init           — подготовить ключи Open WebUI, team-a и team-b
+#   ./scripts/keys.sh create         — ввести имя команды и выбрать ограничения в диалоге
+#   ./scripts/keys.sh check team-a   — проверить ключ из .secrets, в том числе после отзыва
+#   ./scripts/keys.sh check          — ввести ключ из админки без отображения на экране
+#   ./scripts/keys.sh revoke team-a  — отозвать ключ и переименовать файл в team-a.revoked
+
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
 
+# При ошибке в аргументах выводит подсказку в stderr и завершает скрипт с кодом 2.
 usage() {
     echo "Использование: $0 init | create | check [КОМАНДА] | revoke КОМАНДА" >&2
     exit 2
 }
 
-# Управляющий API вызываем из самого контейнера. Секреты не попадают в argv.
+# Запускает keys.py с указанной операцией внутри контейнера LiteLLM.
+# Мастер-ключ берётся из окружения контейнера. Ключи для регистрации и отзыва идут через stdin.
 manage() {
     docker compose exec -T litellm python -c "$(cat scripts/keys.py)" "$@"
 }
 
+# Принимает имя команды и режим init или create. Записывает новый ключ
+# в отдельный файл с правами 600. При отмене выдачи файл не создаётся.
 issue_key() {
     local team=$1 file=".secrets/$1.key" key
     if [[ -e $file ]]; then
@@ -27,6 +39,8 @@ issue_key() {
     echo "Ключ команды $team сохранён в $file"
 }
 
+# Берёт ключ команды из .key или .revoked, а без аргументов читает его из stdin.
+# Отправляет один запрос модели через Nginx и возвращает успех только при HTTP 200.
 check_key() {
     local key file host port ip cert_dir response status
     if [[ $# -eq 0 ]]; then

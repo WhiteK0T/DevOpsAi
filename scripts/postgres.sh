@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# Общие функции установки и восстановления. В кластере Compose локальный
-# сокет доступен администратору внутри контейнера. Для внешнего сервера — libpq.
+# Общие функции для работы с PostgreSQL при установке и восстановлении LiteLLM.
+# install.sh и scripts/restore.sh подключают этот файл из корня проекта.
+#   source scripts/postgres.sh
+#   db_exists
+# При самостоятельном запуске файл только определяет функции.
+
+# Выполняет команду PostgreSQL в тестовом контейнере, на хосте для внешней БД
+# или в сервисе postgres по умолчанию. На хосте параметры подключения задаёт libpq.
 pg() {
     if [[ -n ${check_container:-} ]]; then
         docker exec -i -e PGUSER=postgres -e APP_DB_PASSWORD "$check_container" "$@"
@@ -11,14 +17,20 @@ pg() {
     fi
 }
 
+# Запускает psql от администратора в базе postgres и останавливается при ошибке SQL.
+# Вывод без заголовков позволяет использовать результат запроса в условиях Bash.
 admin_sql() {
     pg psql -X -qAt -v ON_ERROR_STOP=1 -d postgres "$@"
 }
 
+# Печатает t, если в выбранном кластере есть база litellm, иначе f.
 db_exists() {
     admin_sql -c "SELECT EXISTS (SELECT FROM pg_database WHERE datname = 'litellm')"
 }
 
+# Проверяет права существующей роли litellm или создаёт её по файлу role.sql
+# из первого аргумента. Без файла использует стандартные права приложения.
+# Для новой роли берёт POSTGRES_PASSWORD сначала из окружения, затем из .env.
 ensure_role() {
     local role_file=${1:-} state
     state=$(admin_sql -c "SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
@@ -44,6 +56,7 @@ ensure_role() {
             # Новая установка или архив, созданный до добавления роли в бэкап.
             echo 'CREATE ROLE litellm LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;'
         fi
+        # psql читает пароль из окружения и подставляет его как строковый литерал SQL.
         cat <<'SQL'
 \getenv app_password APP_DB_PASSWORD
 ALTER ROLE litellm PASSWORD :'app_password';

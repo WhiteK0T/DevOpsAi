@@ -1,4 +1,14 @@
-"""Клиент внутреннего API LiteLLM. Запускается через keys.sh внутри контейнера."""
+"""Управляет командами и ключами через внутренний API LiteLLM.
+
+Запускайте из корня проекта через обёртку на хосте.
+    ./scripts/keys.sh init
+    ./scripts/keys.sh create
+    ./scripts/keys.sh revoke team-a
+
+Обёртка выполняет этот код внутри контейнера LiteLLM. Мастер-ключ берётся
+из окружения контейнера. В stdout выводится только выданный ключ команды,
+чтобы обёртка могла записать его в .secrets.
+"""
 
 import json
 import math
@@ -21,6 +31,7 @@ BUDGET_PERIODS = {
 
 
 def api(path, body=None, token=MASTER):
+    """Возвращает JSON-ответ LiteLLM. Без тела отправляет GET, с телом — POST."""
     request = Request(
         "http://127.0.0.1:4000" + path,
         data=json.dumps(body).encode() if body is not None else None,
@@ -31,12 +42,13 @@ def api(path, body=None, token=MASTER):
 
 
 def ask(prompt):
-    # stdout получает keys.sh для записи ключа. Весь диалог идёт через stderr.
+    """Пишет вопрос в stderr и возвращает ответ без пробелов по краям."""
     print(prompt, end=" ", file=sys.stderr, flush=True)
     return input().strip()
 
 
 def positive_int(label, maximum):
+    """Повторяет вопрос, пока не получит целое число от 1 до maximum включительно."""
     while True:
         value = ask(label).lstrip("0")
         if not re.fullmatch(r"[0-9]+", value):
@@ -48,6 +60,7 @@ def positive_int(label, maximum):
 
 
 def budget():
+    """Возвращает сумму в USD и пару (название периода, код). Без сброса код равен None."""
     while True:
         value = ask("Бюджет в USD:").replace(",", ".")
         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) and 0 < float(value) < math.inf:
@@ -61,10 +74,16 @@ def budget():
 
 
 def confirm(prompt):
+    """Принимает явное согласие на русском или английском. Пустой ответ означает отказ."""
     return ask(prompt + " [д/Н]").lower() in {"да", "д", "yes", "y"}
 
 
 def prompt_limits(team):
+    """Собирает ограничения ключа и запрашивает подтверждение выдачи.
+
+    Возвращает None при отмене и пустой словарь при двойном подтверждении
+    выдачи без ограничений.
+    """
     print("""Выберите ограничения для ключа
 1. Запросы в минуту (RPM)
 2. Токены в минуту (TPM)
@@ -108,6 +127,7 @@ def prompt_limits(team):
 
 
 def create_team_key(name, limits):
+    """Находит или создаёт команду и выпускает ключ с выбранными для него лимитами."""
     teams = api("/team/list?team_alias=" + name)
     team = next((t for t in teams if t["team_alias"] == name), None)
     if team is None:
@@ -120,6 +140,7 @@ def create_team_key(name, limits):
 
 
 def ensure_webui_key(key):
+    """Проверяет ключ Open WebUI через список моделей и регистрирует его только при HTTP 401."""
     if not key.startswith("sk-"):
         sys.exit("Проверьте WEBUI_API_KEY в .env")
     try:

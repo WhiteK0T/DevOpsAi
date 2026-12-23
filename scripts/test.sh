@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Проверяет работающий стенд через HTTPS. Нужны curl, jq и активные ключи обеих команд.
+# Из корня проекта запустите базовую проверку или добавьте один из флагов.
+#   ./scripts/test.sh           — проверить чат, закрытые маршруты и ответы модели
+#   ./scripts/test.sh --login   — дополнительно войти в Open WebUI и отправить сообщение
+#   ./scripts/test.sh --limits  — дополнительно проверить лимиты в 5 и 20 запросов в минуту
+# Тесты расходуют лимиты. Перед --limits подождите минуту без запросов от обеих команд.
+
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
@@ -18,6 +25,8 @@ tmp=$(mktemp -d)
 body="$tmp/body"
 trap 'rm -f "$body" "$body.login"; rmdir "$tmp"' EXIT
 
+# Принимает ожидаемый HTTP-код, путь, ключ (или пустую строку) и параметры curl.
+# Сохраняет тело ответа в файл для проверки через jq и прерывает тест при неверном коде.
 check() {
     local expected=$1 path=$2 key=${3:-} status
     shift 3
@@ -52,6 +61,7 @@ for team in team-a team-b; do
     if [[ ${1:-} == --limits ]]; then
         if [[ $team == team-a ]]; then limit=5; else limit=20; fi
         short=$(jq -c '.max_tokens=1' <<< "$prompt")
+        # Первый запрос к модели уже выполнен при проверке содержимого ответа.
         for ((i=2; i<=limit; i++)); do
             check 200 /v1/chat/completions "$key" --data-binary "$short"
         done

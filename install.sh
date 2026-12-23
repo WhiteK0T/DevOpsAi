@@ -1,11 +1,24 @@
 #!/usr/bin/env bash
+# Готовит и запускает стенд DevOpsAi. На хосте уже должен работать Docker с Compose.
+# Перед первым запуском на VPS укажите адрес и настройки TLS в .env по образцу .env.example.
+#
+# Из корня проекта выберите один режим.
+#   ./install.sh             — полная установка и запуск всех сервисов
+#   ./install.sh --prepare   — подготовка .env, TLS и PostgreSQL для ручного запуска
+#   ./install.sh --init-env  — только подготовка .env перед восстановлением из копии
+#   ./install.sh --help      — справка по режимам
+
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
 
+# Выводит причину ошибки в stderr и останавливает установку с кодом 1.
 fail() { echo "$*" >&2; exit 1; }
+
+# Читает значение по имени из строки ИМЯ=значение, не исполняя .env как код Bash.
 value() { sed -n "s/^$1=//p" .env; }
 
+# Проверяет клиент Docker, плагин Compose и доступ текущего пользователя к демону.
 check_docker() {
     command -v docker >/dev/null ||
         fail "Docker не найден. Установите Docker с плагином Compose и повторите запуск."
@@ -16,6 +29,7 @@ check_docker() {
     echo "Docker и Docker Compose доступны."
 }
 
+# Заполняет только пустую строку ИМЯ= в .env. Второй аргумент задаёт префикс ключа.
 generate() {
     local name=$1 prefix=${2:-} secret
     if grep -qx "$name=" .env; then
@@ -24,6 +38,8 @@ generate() {
     fi
 }
 
+# Создаёт .env при необходимости, ограничивает доступ к нему и проверяет
+# итоговую конфигурацию Compose без вывода секретов в терминал.
 init_env() {
     if [[ ! -e .env ]]; then
         cp .env.example .env
@@ -44,16 +60,21 @@ init_env() {
     docker compose config --quiet
 }
 
+# Даже один файл или битая ссылка в каталоге блокирует выпуск новой пары поверх старой.
 has_cert_files() {
     [[ -e $1/fullchain.pem || -L $1/fullchain.pem || -e $1/privkey.pem || -L $1/privkey.pem ]]
 }
 
+# По корневому каталогу Certbot и домену записывает в .env оба пути для Nginx.
+# Символические ссылки из live ведут к файлам в archive.
 use_certbot_dir() {
     local root=$1 host=$2
     [[ -d $root/archive/$host ]] || fail "Не найден архив Certbot для $host"
     sed -i "s|^CERT_DIR=.*|CERT_DIR=$root/live/$host|;s|^CERT_ARCHIVE=.*|CERT_ARCHIVE=$root/archive/$host|" .env
 }
 
+# Ищет настройки продления для каталога и домена в Compose, systemd или cron.
+# Наличие расписания само по себе не подтверждает успешное продление.
 renewal_status() {
     local dir=$1 host=$2 timer
     if [[ $(value COMPOSE_PROFILES) == certbot ]]; then
@@ -77,6 +98,8 @@ renewal_status() {
     echo "Автообновление не подтверждено. Проверьте расписание владельца сертификата."
 }
 
+# Ищет существующий сертификат и при его отсутствии использует TLS_MODE для выпуска.
+# Проверяет имя хоста, соответствие закрытого ключа и срок действия сертификата.
 prepare_tls() {
     local host mode dir san check email cert key pub
     host=$(value PUBLIC_HOST)
@@ -135,6 +158,8 @@ prepare_tls() {
     openssl x509 -in "$cert" -checkend 1209600 -noout >/dev/null || echo "До истечения осталось менее 14 дней."
 }
 
+# Запускает PostgreSQL и готовит роль и базу litellm. Если сохранились ключи,
+# отсутствие базы может означать потерю данных. В этом случае просит восстановить копию.
 prepare_db() {
     local exists
     source scripts/postgres.sh
@@ -151,6 +176,8 @@ prepare_db() {
     fi
 }
 
+# Дожидается готовности LiteLLM и Ollama, загружает недостающую модель и
+# регистрирует ключи до запуска Open WebUI. В конце проверяет конфигурацию Nginx.
 start_services() {
     docker compose up -d --wait --wait-timeout 240 litellm
     if ! docker compose exec -T ollama ollama show qwen2.5:0.5b >/dev/null 2>&1; then
@@ -164,6 +191,7 @@ start_services() {
     echo "Администратор указан в .env, ключи команд находятся в .secrets/."
 }
 
+# Показывает, на каком этапе останавливается каждый режим установки.
 usage() {
     echo "Использование: $0 [--init-env | --prepare]"
     echo "  --init-env  Подготовить только .env перед восстановлением из копии"

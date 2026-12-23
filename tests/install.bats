@@ -1,5 +1,12 @@
 #!/usr/bin/env bats
+# Проверяет режимы install.sh, повторный запуск и защиту существующих данных.
+# Docker заменён тестовой командой. Сертификаты создаёт локальный OpenSSL.
+# Запуск из корня проекта с установленным Bats.
+#   bats tests/install.bats
+#   bats tests                 — запустить все тесты
 
+# Перед каждым тестом копирует скрипты в новый временный каталог и подменяет
+# docker через PATH, чтобы тест не обращался к рабочим контейнерам и секретам.
 setup() {
     local root="$BATS_TEST_DIRNAME/.."
     cd "$BATS_TEST_TMPDIR" || return 1
@@ -10,6 +17,8 @@ setup() {
     export PATH="$PWD/bin:$PATH"
     cat > bin/docker <<'MOCK'
 #!/usr/bin/env bash
+# Имитирует команды Docker, которые вызывает установщик. Файлы в текущем
+# каталоге позволяют тесту проверить, какие этапы установки выполнялись.
 case "$*" in
     "compose version") [[ -z ${NO_COMPOSE:-} ]] ;;
     info) [[ -z ${NO_DAEMON:-} ]] ;;
