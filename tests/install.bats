@@ -363,21 +363,27 @@ standalone() {
     run ./install.sh --prepare
     [ "$status" -eq 0 ]
     grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml:compose.low-memory.yaml' .env
+    # Сверяем RAM и RAM со swap для каждого сервиса. Сумма не выявит перестановку лимитов.
     "$cli" compose config --format json | jq -e '
+        def limits_mib: [.mem_limit, .memswap_limit] | map(tonumber / 1048576);
         .services as $s |
         ($s.certbot != null) and ([$s.nginx.ports[].published] | sort) == ["443", "80"] and
         $s.ollama.image == "devopsai-ollama-cpu:0.40.25" and $s.ollama.pull_policy == "never" and
         $s.ollama.environment.OLLAMA_NO_CLOUD == "1" and $s.ollama.environment.LLAMA_ARG_THREADS == "1" and
         $s.ollama.environment.OLLAMA_CONTEXT_LENGTH == "2048" and
-        ([$s.ollama, $s.litellm, $s.postgres, $s.mcp, $s["open-webui"], $s.nginx] |
-         all(.[]; (.mem_limit | tonumber) > 0 and (.memswap_limit | tonumber) > (.mem_limit | tonumber)) and
-         (map(.mem_limit | tonumber) | add) == 1600 * 1048576)'
+        ($s.ollama | limits_mib) == [576, 1024] and
+        ($s.litellm | limits_mib) == [1024, 2048] and
+        ($s["open-webui"] | limits_mib) == [320, 960] and
+        ($s.postgres | limits_mib) == [128, 256] and
+        ($s.mcp | limits_mib) == [96, 160] and
+        ($s.nginx | limits_mib) == [32, 64]'
     sed -i 's/^LOW_MEMORY=.*/LOW_MEMORY=false/' .env
     NO_CPU_IMAGE=1 run ./install.sh --prepare
     [ "$status" -eq 0 ]
     grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml' .env
     "$cli" compose config --format json | jq -e '
-        .services.ollama.image == "ollama/ollama:0.40.25" and .services.litellm.mem_limit == null'
+        .services.ollama.image == "ollama/ollama:0.40.25" and
+        all(.services[]; .mem_limit == null and .memswap_limit == null)'
     sha256sum --check previous
 }
 

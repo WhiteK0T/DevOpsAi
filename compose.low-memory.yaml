@@ -20,8 +20,9 @@ services:
       OMP_NUM_THREADS: "1"
 
   litellm:
-    mem_limit: 448m
-    memswap_limit: 1408m
+    # Запас RAM при запуске помогает LiteLLM пройти проверку готовности даже с медленным swap.
+    mem_limit: 1g
+    memswap_limit: 2g
     environment:
       MALLOC_ARENA_MAX: "2"
       RAYON_NUM_THREADS: "1"
