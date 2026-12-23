@@ -2,21 +2,48 @@
 
 [Nginx](nginx/default.conf) принимает HTTPS-запросы к чату Open WebUI (`/`) и API LiteLLM (`/v1/`). Оба используют локальную модель `qwen2.5:0.5b` в Ollama. PostgreSQL 18 и админка LiteLLM доступны только внутри сети Docker.
 
-## Подготовка на Ubuntu
+## Установка на Ubuntu
 
-Установите Docker с плагином Compose через [WhiteK0T/docker-install](https://github.com/WhiteK0T/docker-install). Скрипт стенда только проверяет их доступность.
+Установите [Docker с плагином Compose](https://github.com/WhiteK0T/docker-install). Для загрузки нужен `curl`. Если его нет, выполните `sudo apt-get update && sudo apt-get install -y curl ca-certificates`. При нехватке других утилит установщик выведет команду для Ubuntu. Пакеты он сам не устанавливает.
+
+**Если переносите стенд из бэкапа, начните с [восстановления на новом VPS](#новый-vps).** Обычная установка создаёт пустую базу.
+
+Для нового стенда выполните одну команду. Git не требуется.
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y git bash openssl curl jq
-git clone https://github.com/WhiteK0T/DevOpsAi.git
-cd DevOpsAi
-cp -n .env.example .env
+curl -fsSL https://raw.githubusercontent.com/WhiteK0T/DevOpsAi/main/install.sh -o install-devopsai.sh && bash install-devopsai.sh
 ```
 
-## Что менять в .env
+Укажите пустой или новый каталог. Нажмите Enter для `./DevOpsAi`. Установщик скачает архив `main` и предложит выбрать режим.
 
-**Для локального запуска** оставьте настройки из [.env.example](.env.example). Чат будет доступен на [https://localhost:8443](https://localhost:8443).
+1. **Локально** — [https://localhost:8443](https://localhost:8443), доступ только с этой машины.
+2. **VPS с IP** — введите публичный IPv4 и откройте порт 443. Браузер предупредит о самоподписанном сертификате.
+3. **VPS с доменом** — заранее направьте домен на сервер, откройте порты 80 и 443. Введите домен и, если нужен новый сертификат, почту для Let's Encrypt.
+
+Адрес чата появится в конце установки. Логин и пароль администратора находятся в `.env` в полях `WEBUI_ADMIN_EMAIL` и `WEBUI_ADMIN_PASSWORD`. Регистрация закрыта.
+
+Перейдите в каталог проекта и проверьте стенд. В примерах используется путь по умолчанию.
+
+```bash
+cd DevOpsAi
+docker compose ps
+./scripts/test.sh --login
+```
+
+В готовом проекте `./install.sh` использует локальные файлы без обновления и пропускает меню, если есть `.env`.
+
+### Только скачать проект
+
+Для ручной настройки или восстановления из копии используйте `--download-only`. Этот режим не создаёт `.env` и не запускает контейнеры.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WhiteK0T/DevOpsAi/main/install.sh -o install-devopsai.sh && bash install-devopsai.sh --download-only
+cd DevOpsAi
+```
+
+## Ручная настройка .env
+
+Для нового стенда выполните `cp -n .env.example .env`. Для локального запуска подойдут настройки из [.env.example](.env.example).
 
 **На VPS** откройте `.env` и замените пять строк по одному из примеров ниже. В `PUBLIC_HOST` укажите IP или домен без `https://` и порта. `LISTEN_IP=0.0.0.0` открывает порт на всех IPv4-интерфейсах сервера.
 
@@ -73,17 +100,7 @@ ACME_EMAIL=ops@example.org
 
 Для нового сертификата Certbot проверяет необходимость продления каждые 12 часов. Если сертификат уже есть, укажите в `CERT_DIR` каталог с `fullchain.pem` и `privkey.pem`. Скрипт проверит файлы без перезаписи. Если ключ доступен только root, запускайте стенд из сессии `sudo -i`.
 
-## Первый запуск
-
-**Если есть бэкап**, сначала [восстановите данные](#бэкап-и-восстановление). При обычном запуске установщик создаст пустую базу.
-
-```bash
-./install.sh
-docker compose ps
-./scripts/test.sh --login
-```
-
-Адрес чата появится в конце установки. Для входа возьмите `WEBUI_ADMIN_EMAIL` и `WEBUI_ADMIN_PASSWORD` из `.env`. Регистрация закрыта, пользователей добавляет администратор.
+После правки `.env` выполните `./install.sh` или запустите сервисы вручную.
 
 <details>
 <summary>Первый запуск вручную через Docker Compose</summary>
@@ -186,7 +203,9 @@ backup=$(ls -d backups/*Z | tail -1)
 
 ### Новый VPS
 
-После [подготовки сервера](#подготовка-на-ubuntu) перенесите в каталог проекта копию, исходный `.env` и `.secrets/`. Обновите адрес и настройки TLS. Оба пароля PostgreSQL можно оставить пустыми для генерации новых. Укажите дату своей копии.
+Установите Docker с Compose и [скачайте проект с флагом `--download-only`](#только-скачать-проект).
+
+Перенесите в выбранный каталог копию, исходный `.env` и `.secrets/`. Обновите адрес и настройки TLS. Оба пароля PostgreSQL можно оставить пустыми для генерации новых. Укажите дату своей копии.
 
 ```bash
 backup=backups/20261222T120000Z

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Готовит и запускает стенд DevOpsAi. На хосте уже должен работать Docker с Compose.
-# Перед первым запуском на VPS укажите адрес и настройки TLS в .env по образцу .env.example.
+# Скачивает и запускает DevOpsAi. Docker и утилиты Ubuntu только проверяет.
+# Отдельный файл запустите командой bash install-devopsai.sh. Выберите каталог
+# (по умолчанию ./DevOpsAi) и режим доступа. В готовом проекте загрузка пропускается.
 #
-# Из корня проекта выберите один режим.
-#   ./install.sh             — полная установка и запуск всех сервисов
-#   ./install.sh --prepare   — подготовка .env, TLS и PostgreSQL для ручного запуска
-#   ./install.sh --init-env  — только подготовка .env перед восстановлением из копии
-#   ./install.sh --help      — справка по режимам
+# Из корня проекта доступны следующие режимы.
+#   ./install.sh                  — полная установка и запуск всех сервисов
+#   ./install.sh --download-only  — только получить файлы проекта для восстановления
+#   ./install.sh --prepare        — подготовка .env, TLS и PostgreSQL для ручного запуска
+#   ./install.sh --init-env       — только подготовка .env перед восстановлением из копии
+#   ./install.sh --help           — справка по режимам
 
 set -euo pipefail
-cd "$(dirname "$0")"
 umask 077
 
 # Выводит причину ошибки в stderr и останавливает установку с кодом 1.
@@ -29,6 +30,131 @@ check_docker() {
     echo "Docker и Docker Compose доступны."
 }
 
+# Собирает одну команду для Ubuntu с теми пакетами, которых не хватает на хосте.
+check_tools() {
+    local tool
+    local -a missing=() tools=(curl tar gzip)
+    if [[ ${1:-} != --download-only ]]; then tools+=(openssl jq); fi
+    for tool in "${tools[@]}"; do
+        command -v "$tool" >/dev/null || missing+=("$tool")
+    done
+    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
+    if (( ${#missing[@]} )); then
+        fail "На Ubuntu установите недостающие пакеты и повторите запуск.
+sudo apt-get update && sudo apt-get install -y ${missing[*]}"
+    fi
+}
+
+# Проверяет наличие файлов, которые нужны для запуска и обслуживания стенда.
+is_project() {
+    local file
+    for file in install.sh compose.yaml .env.example litellm/config.yaml \
+                nginx/{default.conf,watch-cert.sh} scripts/{keys.py,keys.sh,postgres.sh,renew.sh} \
+                scripts/{backup.sh,restore.sh,test.sh}; do
+        [[ -s $1/$file && -f $1/$file ]] || return 1
+    done
+}
+
+# Скачивает архив main в соседний временный каталог. Только после проверки
+# переносит проект целиком, чтобы при обрыве связи не оставить неполную установку.
+download_project() (
+    local target=$1 parent tmp
+    if [[ -L $target || ( -e $target && ! -d $target ) ]] ||
+       [[ -d $target && -n $(ls -A -- "$target") ]]; then
+        fail "В $target уже есть другие файлы. Выберите пустой каталог или готовый проект DevOpsAi."
+    fi
+    parent=$(dirname -- "$target")
+    mkdir -p -- "$parent"
+    tmp=$(mktemp -d -- "$parent/.devopsai.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+
+    echo "Скачиваем DevOpsAi из GitHub в $target"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --retry 2 --connect-timeout 15 --max-time 120 --output "$tmp/main.tar.gz" \
+        https://codeload.github.com/WhiteK0T/DevOpsAi/tar.gz/refs/heads/main
+    # Сам каталог по умолчанию доступен только владельцу. Файлы конфигурации
+    # внутри него должны читаться процессами в контейнерах после монтирования.
+    mkdir "$tmp/project"
+    umask 022
+    tar -xzf "$tmp/main.tar.gz" -C "$tmp/project" --strip-components=1 --no-same-owner --no-same-permissions
+    is_project "$tmp/project" || fail "В архиве отсутствуют обязательные файлы DevOpsAi."
+    # Секреты и сертификаты создаются на сервере или переносятся владельцем стенда.
+    if [[ -e $tmp/project/.env || -e $tmp/project/.secrets || -e $tmp/project/certs ||
+          -e $tmp/project/.letsencrypt || -n $(find "$tmp/project" -type l -print -quit) ]]; then
+        fail "Архив содержит локальные настройки, сертификаты или символические ссылки."
+    fi
+    if [[ -d $target ]]; then chmod --reference="$target" "$tmp/project"; fi
+    mv -T -- "$tmp/project" "$target"
+)
+
+# Внутри проекта используем каталог скрипта. Для отдельного установщика
+# относительный путь отсчитываем от каталога, из которого его запустили.
+select_project() {
+    local dir
+    dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+    if ! is_project "$dir"; then
+        read -r -p "Каталог установки [./DevOpsAi] " dir || fail "Не удалось прочитать путь установки."
+        dir=${dir:-./DevOpsAi}
+        if [[ $dir == \~/* ]]; then dir="$HOME/${dir:2}"; fi
+        if ! is_project "$dir"; then
+            download_project "$dir"
+        fi
+    fi
+    cd -- "$dir"
+    printf 'Каталог проекта — %s\n' "$PWD"
+}
+
+# Принимает четыре десятичных октета от 0 до 255 без ведущих нулей.
+valid_ipv4() {
+    local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    [[ $1 =~ ^($octet\.){3}$octet$ ]]
+}
+
+# Проверяет полное доменное имя без схемы, порта и пути. Поддерживает имена в Punycode.
+valid_domain() {
+    local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    [[ ${#1} -le 253 && $1 =~ ^($label\.)+$label$ && ${1##*.} == *[A-Za-z]* ]]
+}
+
+# Запрашивает параметры только при первом запуске. До завершения диалога
+# не создаёт .env, чтобы прерванная настройка не выглядела готовой.
+configure_env() {
+    local mode host tls=selfsigned email=
+    echo "Выберите режим запуска"
+    echo "  1. Локально — https://localhost:8443"
+    echo "  2. VPS с IPv4 — порт 443, самоподписанный сертификат"
+    echo "  3. VPS с доменом — порт 443, Let's Encrypt через порт 80"
+    read -r -p "Режим [1–3] " mode || fail "Выберите режим запуска или подготовьте .env вручную."
+    case $mode in
+        1)
+            cp .env.example .env
+            return
+            ;;
+        2)
+            read -r -p "Публичный IPv4 сервера " host || fail "Не указан IPv4."
+            valid_ipv4 "$host" || fail "Укажите IPv4 без схемы и порта, например 203.0.113.10."
+            ;;
+        3)
+            read -r -p "Домен, например chat.example.org " host || fail "Не указан домен."
+            host=${host,,}
+            valid_domain "$host" || fail "Укажите домен без схемы, порта и пути."
+            tls=letsencrypt
+            if ! has_cert_files ./certs && ! has_cert_files "/etc/letsencrypt/live/$host" &&
+               ! has_cert_files "./.letsencrypt/live/$host"; then
+                read -r -p "Электронная почта для Let's Encrypt " email || fail "Не указана почта."
+                if [[ ! $email =~ ^[A-Za-z0-9._%+-]+@ ]] || ! valid_domain "${email#*@}"; then
+                    fail "Укажите почту, например ops@example.org."
+                fi
+            fi
+            ;;
+        *) fail "Выберите 1, 2 или 3." ;;
+    esac
+
+    sed -e 's/^LISTEN_IP=.*/LISTEN_IP=0.0.0.0/' -e 's/^HTTPS_PORT=.*/HTTPS_PORT=443/' \
+        -e "s/^PUBLIC_HOST=.*/PUBLIC_HOST=$host/" -e "s/^TLS_MODE=.*/TLS_MODE=$tls/" \
+        -e "s/^ACME_EMAIL=.*/ACME_EMAIL=$email/" .env.example > .env
+}
+
 # Заполняет только пустую строку ИМЯ= в .env. Второй аргумент задаёт префикс ключа.
 generate() {
     local name=$1 prefix=${2:-} secret
@@ -42,7 +168,7 @@ generate() {
 # итоговую конфигурацию Compose без вывода секретов в терминал.
 init_env() {
     if [[ ! -e .env ]]; then
-        cp .env.example .env
+        configure_env
     fi
     chmod 600 .env
 
@@ -193,20 +319,24 @@ start_services() {
 
 # Показывает, на каком этапе останавливается каждый режим установки.
 usage() {
-    echo "Использование: $0 [--init-env | --prepare]"
-    echo "  --init-env  Подготовить только .env перед восстановлением из копии"
-    echo "  --prepare   Подготовить .env, TLS и базу для ручного запуска"
-    echo "  Без флагов  Подготовить и запустить весь стенд"
+    echo "Использование: $0 [--download-only | --init-env | --prepare]"
+    echo "  --download-only  Получить файлы проекта без создания .env и запуска Docker"
+    echo "  --init-env       Подготовить только .env перед восстановлением из копии"
+    echo "  --prepare        Подготовить .env, TLS и базу для ручного запуска"
+    echo "  Без флагов       Подготовить и запустить весь стенд"
 }
 
 if (( $# > 1 )); then usage >&2; exit 2; fi
 case ${1:-} in
     --help|-h) usage; exit 0 ;;
-    --init-env|--prepare|"") ;;
+    --download-only|--init-env|--prepare|"") ;;
     *) usage >&2; exit 2 ;;
 esac
 
-check_docker
+if [[ ${1:-} != --download-only ]]; then check_docker; fi
+check_tools "$@"
+select_project
+if [[ ${1:-} == --download-only ]]; then exit 0; fi
 init_env
 if [[ ${1:-} == --init-env ]]; then exit 0; fi
 prepare_tls

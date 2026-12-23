@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 # Проверяет режимы install.sh, повторный запуск и защиту существующих данных.
-# Docker заменён тестовой командой. Сертификаты создаёт локальный OpenSSL.
+# Docker и скачивание с GitHub имитируются локально. Сертификаты создаёт OpenSSL.
 # Запуск из корня проекта с установленным Bats.
 #   bats tests/install.bats
 #   bats tests                 — запустить все тесты
@@ -10,11 +10,27 @@
 setup() {
     local root="$BATS_TEST_DIRNAME/.."
     cd "$BATS_TEST_TMPDIR" || return 1
-    cp "$root/install.sh" "$root/.env.example" .
+    cp "$root/install.sh" "$root/.env.example" "$root/compose.yaml" .
+    cp -R "$root/nginx" "$root/litellm" .
     mkdir scripts
     cp "$root"/scripts/*.{sh,py} scripts/
     mkdir bin
     export PATH="$PWD/bin:$PATH"
+    cat > bin/curl <<'MOCK'
+#!/usr/bin/env bash
+# Возвращает архив из временного каталога теста. Любой другой URL — ошибка.
+[[ ${!#} == https://codeload.github.com/WhiteK0T/DevOpsAi/tar.gz/refs/heads/main ]] || exit 99
+touch "$BATS_TEST_TMPDIR/downloaded"
+[[ -z ${NO_DOWNLOAD:-} ]] || exit 22
+while (( $# )); do
+    if [[ $1 == --output ]]; then
+        cp "$BATS_TEST_TMPDIR/main.tar.gz" "$2"
+        exit $?
+    fi
+    shift
+done
+exit 99
+MOCK
     cat > bin/docker <<'MOCK'
 #!/usr/bin/env bash
 # Имитирует команды Docker, которые вызывает установщик. Файлы в текущем
@@ -49,7 +65,124 @@ case "$*" in
     *) exit 99 ;;
 esac
 MOCK
-    chmod +x bin/docker
+    chmod +x bin/docker bin/curl
+}
+
+# Собирает локальный аналог архива GitHub и оставляет рядом с точкой запуска
+# только один файл. Установщик должен получить все остальные файлы из архива.
+standalone() {
+    tar -czf main.tar.gz --transform='s|^|DevOpsAi-main/|' \
+        install.sh compose.yaml .env.example nginx litellm scripts
+    mkdir launch
+    cp install.sh launch/install-devopsai.sh
+    cd launch || return 1
+}
+
+@test "Один файл скачивает проект в ./DevOpsAi, режим 1 запускает локальный стенд" {
+    standalone
+    run bash install-devopsai.sh <<< $'\n1'
+    [ "$status" -eq 0 ]
+    [ "$(stat -c %a DevOpsAi)" = 700 ]
+    [ "$(stat -c %a DevOpsAi/litellm/config.yaml)" = 644 ]
+    [ -x DevOpsAi/scripts/keys.sh ]
+    [ -e DevOpsAi/nginx-tested ]
+    grep -Fxq 'LISTEN_IP=127.0.0.1' DevOpsAi/.env
+    grep -Fxq 'HTTPS_PORT=8443' DevOpsAi/.env
+    [ ! -e .env ]
+    [ -z "$(find . -name '.devopsai.*')" ]
+}
+
+@test "--download-only работает без Docker и сохраняет пробелы в выбранном пути" {
+    standalone
+    NO_DAEMON=1 run bash install-devopsai.sh --download-only <<< 'folder/my service'
+    [ "$status" -eq 0 ]
+    [ -s 'folder/my service/compose.yaml' ]
+    [ ! -e 'folder/my service/.env' ]
+    [ ! -e 'folder/my service/certs' ]
+    [ ! -e 'folder/my service/postgres-started' ]
+}
+
+@test "Распаковка сохраняет права существующего пустого каталога" {
+    standalone
+    for mode in 700 750; do
+        mkdir -m "$mode" "private-$mode"
+        run bash install-devopsai.sh --download-only <<< "private-$mode"
+        [ "$status" -eq 0 ]
+        [ "$(stat -c %a "private-$mode")" = "$mode" ]
+    done
+}
+
+@test "Готовый проект запускается повторно без загрузки и без меню" {
+    standalone
+    mkdir existing
+    run bash install-devopsai.sh <<< $'existing\n1'
+    [ "$status" -eq 0 ]
+    echo '# локальная правка' >> existing/litellm/config.yaml
+    sha256sum existing/.env existing/litellm/config.yaml existing/.secrets/*.key > previous
+    NO_DOWNLOAD=1 run bash install-devopsai.sh <<< existing
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Выберите режим"* ]]
+    sha256sum --check previous
+}
+
+@test "Установщик сохраняет посторонний каталог и его скрытые файлы" {
+    standalone
+    mkdir existing
+    echo existing > existing/.env
+    run bash install-devopsai.sh <<< existing
+    [ "$status" -ne 0 ]
+    grep -Fxq existing existing/.env
+    [ ! -e "$BATS_TEST_TMPDIR/downloaded" ]
+}
+
+@test "Ошибка загрузки и испорченный архив не оставляют частично установленный проект" {
+    standalone
+    NO_DOWNLOAD=1 run bash install-devopsai.sh --download-only <<< ''
+    [ "$status" -ne 0 ]
+    [ ! -e DevOpsAi ]
+    echo broken > ../main.tar.gz
+    run bash install-devopsai.sh --download-only <<< ''
+    [ "$status" -ne 0 ]
+    [ ! -e DevOpsAi ]
+    [ -z "$(find . -name '.devopsai.*')" ]
+}
+
+@test "Архив с чужими секретами не используется" {
+    echo test-only > .env
+    standalone
+    tar -czf ../main.tar.gz --transform='s|^|DevOpsAi-main/|' -C .. \
+        install.sh compose.yaml .env.example .env nginx litellm scripts
+    run bash install-devopsai.sh --download-only <<< ''
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"локальные настройки"* ]]
+    [ ! -e DevOpsAi ]
+}
+
+@test "Если утилит нет, скрипт печатает команду для Ubuntu и останавливается" {
+    ln -s "$(command -v bash)" bin/bash
+    run env PATH="$PWD/bin" ./install.sh
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"sudo apt-get install -y tar gzip openssl jq"* ]]
+    [ ! -e .env ]
+}
+
+@test "Режим 2 создаёт сертификат для IP и открывает порт 443" {
+    run ./install.sh <<< $'2\n203.0.113.10'
+    [ "$status" -eq 0 ]
+    grep -Fxq LISTEN_IP=0.0.0.0 .env
+    grep -Fxq HTTPS_PORT=443 .env
+    grep -Fxq TLS_MODE=selfsigned .env
+    openssl x509 -in certs/fullchain.pem -noout -checkip 203.0.113.10 | grep -q 'does match'
+}
+
+@test "Отмена и некорректный ввод в меню не создают .env" {
+    for input in '' 4 2 $'2\n203.0.113.256' $'3\nhttps://host.test' \
+                 $'3\n203.0.113.10' $'3\nchat.example.test\nbad@email'; do
+        run ./install.sh <<< "$input"
+        [ "$status" -ne 0 ]
+        [ ! -e .env ]
+        [ ! -e postgres-started ]
+    done
 }
 
 @test "Без Docker установщик останавливается и не создаёт .env" {
@@ -71,7 +204,7 @@ MOCK
 }
 
 @test "--init-env готовит секреты для восстановления без TLS и контейнеров" {
-    run ./install.sh --init-env
+    run ./install.sh --init-env <<< 1
     [ "$status" -eq 0 ]
     grep -Eq '^POSTGRES_PASSWORD=[0-9a-f]{64}$' .env
     [ ! -e certs ]
@@ -81,7 +214,7 @@ MOCK
 }
 
 @test "--prepare настраивает TLS и БД, остальные сервисы запускаются вручную" {
-    DB_MISSING=1 run ./install.sh --prepare
+    DB_MISSING=1 run ./install.sh --prepare <<< 1
     [ "$status" -eq 0 ]
     [ -s certs/fullchain.pem ]
     [ -e postgres-started ]
@@ -105,7 +238,7 @@ MOCK
 }
 
 @test "Повторный запуск сохраняет секреты и TLS-сертификат" {
-    run ./install.sh
+    run ./install.sh <<< 1
     [ "$status" -eq 0 ]
     [ "$(stat -c %a .env)" = 600 ]
     [ "$(stat -c %a certs/privkey.pem)" = 600 ]
@@ -131,7 +264,7 @@ MOCK
 }
 
 @test "Чужой сертификат не заменяется при несовпадении имени хоста" {
-    run ./install.sh
+    run ./install.sh <<< 1
     [ "$status" -eq 0 ]
     sha256sum certs/*.pem > previous
     sed -i 's/^PUBLIC_HOST=.*/PUBLIC_HOST=another.invalid/' .env
@@ -141,13 +274,13 @@ MOCK
     sha256sum --check previous
 }
 
-@test "Certbot подключает архив и профиль продления, повторный запуск сохраняет сертификат" {
-    sed -e 's/^PUBLIC_HOST=.*/PUBLIC_HOST=chat.example.test/' \
-        -e 's/^TLS_MODE=.*/TLS_MODE=letsencrypt/' \
-        -e 's/^ACME_EMAIL=.*/ACME_EMAIL=ops@example.test/' .env.example > .env
+@test "Режим 3 включает Certbot, повторный запуск сохраняет сертификат" {
     mkdir .letsencrypt
-    run ./install.sh --prepare
+    run ./install.sh --prepare <<< $'3\nChat.Example.Test\nops@example.test'
     [ "$status" -eq 0 ]
+    grep -Fxq 'PUBLIC_HOST=chat.example.test' .env
+    grep -Fxq 'ACME_EMAIL=ops@example.test' .env
+    grep -Fxq 'TLS_MODE=letsencrypt' .env
     grep -Fxq 'CERT_DIR=./.letsencrypt/live/chat.example.test' .env
     grep -Fxq 'CERT_ARCHIVE=./.letsencrypt/archive/chat.example.test' .env
     grep -Fxq 'COMPOSE_PROFILES=certbot' .env
@@ -161,7 +294,7 @@ MOCK
 @test "Неполная пара сертификата и ключа сохраняется" {
     mkdir certs
     echo incomplete > certs/privkey.pem
-    run ./install.sh
+    run ./install.sh <<< 1
     [ "$status" -eq 1 ]
     [[ "$output" == *"оба файла"* ]]
     grep -qx incomplete certs/privkey.pem
@@ -171,7 +304,7 @@ MOCK
 @test "Сохранившийся ключ блокирует создание новой пустой базы" {
     mkdir .secrets
     echo test-only > .secrets/team-a.key
-    DB_MISSING=1 run ./install.sh
+    DB_MISSING=1 run ./install.sh <<< 1
     [ "$status" -eq 1 ]
     [[ "$output" == *"restore.sh"* ]]
     [ ! -e database-created ]
@@ -188,7 +321,7 @@ MOCK
 @test "Отозванный ключ не выпускается заново, отсутствующая модель загружается" {
     mkdir .secrets
     echo test-only > .secrets/team-a.revoked
-    NO_MODEL=1 run ./install.sh
+    NO_MODEL=1 run ./install.sh <<< 1
     [ "$status" -eq 0 ]
     [ -e model-pulled ]
     [ ! -e .secrets/team-a.key ]
