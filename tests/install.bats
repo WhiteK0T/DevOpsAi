@@ -10,7 +10,9 @@
 setup() {
     local root="$BATS_TEST_DIRNAME/.."
     cd "$BATS_TEST_TMPDIR" || return 1
-    cp "$root/install.sh" "$root/.env.example" "$root/compose.yaml" .
+    cp "$root"/{install.sh,.env.example,compose.yaml,compose.domain.yaml} .
+    # Не используем реальные сертификаты и конфигурацию Certbot машины с тестами.
+    sed -i "s|/etc/letsencrypt|$PWD/system/letsencrypt|g" install.sh
     cp -R "$root/nginx" "$root/litellm" .
     mkdir -p mcp/app data
     cp "$root"/mcp/{Dockerfile,requirements.txt,connect.py} mcp/
@@ -43,7 +45,15 @@ case "$*" in
     "compose version") [[ -z ${NO_COMPOSE:-} ]] ;;
     info) [[ -z ${NO_DAEMON:-} ]] ;;
     "compose config --quiet") ;;
-    "compose run --rm --no-deps --service-ports --entrypoint certbot certbot certonly "*)
+    "compose up -d --no-deps --wait --wait-timeout 60 nginx")
+        [[ $NGINX_SITE == bootstrap.conf && -d .letsencrypt/webroot ]] || exit 99
+        touch http-started ;;
+    "compose stop nginx") touch http-stopped ;;
+    "compose port certbot 80") [[ -n ${OLD_CERTBOT:-} ]] && echo 0.0.0.0:80 ;;
+    "compose stop certbot") touch old-certbot-stopped ;;
+    "compose run --rm --no-deps --entrypoint certbot certbot certonly --webroot --webroot-path /var/www/certbot "*)
+        [[ -e http-started && ! -e http-stopped ]] || exit 99
+        [[ -z ${ACME_FAILED:-} ]] || exit 1
         # Имитируем каталоги Certbot без обращения к Let's Encrypt.
         host=${!#}
         [[ $host == chat.example.test ]] || exit 99
@@ -78,7 +88,7 @@ MOCK
 # только один файл. Установщик должен получить все остальные файлы из архива.
 standalone() {
     tar -czf main.tar.gz --transform='s|^|DevOpsAi-main/|' \
-        install.sh compose.yaml .env.example nginx litellm scripts mcp data
+        install.sh compose.yaml compose.domain.yaml .env.example nginx litellm scripts mcp data
     mkdir launch
     cp install.sh launch/install-devopsai.sh
     cd launch || return 1
@@ -94,6 +104,8 @@ standalone() {
     [ -s DevOpsAi/data/test.md ]
     [ -e DevOpsAi/mcp-connected ]
     [ -e DevOpsAi/nginx-tested ]
+    grep -Fxq 'COMPOSE_FILE=compose.yaml' DevOpsAi/.env
+    [ ! -e DevOpsAi/http-started ]
     grep -Fxq 'LISTEN_IP=127.0.0.1' DevOpsAi/.env
     grep -Fxq 'HTTPS_PORT=8443' DevOpsAi/.env
     [ ! -e .env ]
@@ -159,7 +171,7 @@ standalone() {
     echo test-only > .env
     standalone
     tar -czf ../main.tar.gz --transform='s|^|DevOpsAi-main/|' -C .. \
-        install.sh compose.yaml .env.example .env nginx litellm scripts mcp data
+        install.sh compose.yaml compose.domain.yaml .env.example .env nginx litellm scripts mcp data
     run bash install-devopsai.sh --download-only <<< ''
     [ "$status" -ne 0 ]
     [[ "$output" == *"локальные настройки"* ]]
@@ -180,6 +192,8 @@ standalone() {
     grep -Fxq LISTEN_IP=0.0.0.0 .env
     grep -Fxq HTTPS_PORT=443 .env
     grep -Fxq TLS_MODE=selfsigned .env
+    grep -Fxq 'COMPOSE_FILE=compose.yaml' .env
+    [ ! -e http-started ]
     openssl x509 -in certs/fullchain.pem -noout -checkip 203.0.113.10 | grep -q 'does match'
 }
 
@@ -315,7 +329,6 @@ standalone() {
 }
 
 @test "Режим 3 включает Certbot, повторный запуск сохраняет сертификат" {
-    mkdir .letsencrypt
     run ./install.sh --prepare <<< $'3\nChat.Example.Test\nops@example.test'
     [ "$status" -eq 0 ]
     grep -Fxq 'PUBLIC_HOST=chat.example.test' .env
@@ -324,11 +337,106 @@ standalone() {
     grep -Fxq 'CERT_DIR=./.letsencrypt/live/chat.example.test' .env
     grep -Fxq 'CERT_ARCHIVE=./.letsencrypt/archive/chat.example.test' .env
     grep -Fxq 'COMPOSE_PROFILES=certbot' .env
+    grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml' .env
+    grep -Fxq "CERTBOT_UID=$EUID" .env
+    [ -e http-started ]
+    [ -e http-stopped ]
+    [ "$(stat -c %a .letsencrypt/webroot)" = 755 ]
     sha256sum .letsencrypt/live/chat.example.test/*.pem > previous
     run ./install.sh --prepare
     [ "$status" -eq 0 ]
     [[ "$output" == *"каждые 12 часов"* ]]
     sha256sum --check previous
+}
+
+@test "Сбой HTTP-01 останавливает временный Nginx и не запускает сервисы" {
+    ACME_FAILED=1 run ./install.sh <<< $'3\nchat.example.test\nops@example.test'
+    [ "$status" -ne 0 ]
+    [ -e http-started ]
+    [ -e http-stopped ]
+    grep -Fxq 'COMPOSE_PROFILES=' .env
+    grep -Fxq 'CERT_DIR=./certs' .env
+    [ ! -e postgres-started ]
+    [ ! -e services-started ]
+}
+
+@test "Системный Certbot в режиме standalone блокирует захват порта 80 даже для другого домена" {
+    mkdir -p system/letsencrypt/renewal
+    echo '  authenticator = standalone' > system/letsencrypt/renewal/another.test.conf
+    sha256sum system/letsencrypt/renewal/*.conf > previous
+    run ./install.sh <<< $'3\nchat.example.test\nops@example.test'
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Конфликт порта 80"* && "$output" == *"another.test.conf"* ]]
+    [ ! -e http-started ]
+    [ ! -e postgres-started ]
+    [ ! -e services-started ]
+    sha256sum --check previous
+}
+
+@test "Системный standalone не мешает VPS с IP, где порт 80 не нужен" {
+    mkdir -p system/letsencrypt/renewal
+    echo 'authenticator = standalone' > system/letsencrypt/renewal/another.test.conf
+    run ./install.sh --prepare <<< $'2\n203.0.113.10'
+    [ "$status" -eq 0 ]
+    [ ! -e http-started ]
+}
+
+@test "При обновлении старого стенда освобождается порт Certbot без замены сертификата" {
+    run ./install.sh --prepare <<< $'3\nchat.example.test\nops@example.test'
+    [ "$status" -eq 0 ]
+    sed -i '/^COMPOSE_FILE=/d; /^CERTBOT_UID=/d' .env
+    echo 'authenticator = standalone' > .letsencrypt/renewal/chat.example.test.conf
+    sha256sum .letsencrypt/live/chat.example.test/*.pem > previous
+    OLD_CERTBOT=1 run ./install.sh
+    [ "$status" -eq 0 ]
+    [ -e old-certbot-stopped ]
+    [ -e nginx-tested ]
+    grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml' .env
+    sha256sum --check previous
+}
+
+@test "Домен с готовой парой получает HTTP-редирект без выпуска и запуска Certbot" {
+    mkdir certs
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+        -subj '/CN=chat.example.test' -addext 'subjectAltName=DNS:chat.example.test' \
+        -keyout certs/privkey.pem -out certs/fullchain.pem
+    sha256sum certs/*.pem > previous
+    run ./install.sh <<< $'3\nchat.example.test'
+    [ "$status" -eq 0 ]
+    grep -Fxq 'COMPOSE_FILE=compose.yaml:compose.domain.yaml' .env
+    grep -Fxq 'COMPOSE_PROFILES=' .env
+    [ ! -e http-started ]
+    sha256sum --check previous
+}
+
+@test "Compose публикует порт 80 только у доменного Nginx, webroot доступен ему только для чтения" {
+    # Для разбора YAML нужен настоящий плагин Compose. К демону Docker не обращаемся.
+    local cli
+    cli=$(PATH="${PATH#*:}" command -v docker) || skip "Нет клиента Docker"
+    "$cli" compose version >/dev/null 2>&1 || skip "Нет плагина Compose"
+    command -v jq >/dev/null || skip "Нет jq"
+    run ./install.sh --init-env <<< 1
+    [ "$status" -eq 0 ]
+    "$cli" compose config --format json | jq -e '
+        [.services.nginx.ports[].published] == ["8443"] and (.services.certbot == null)'
+
+    sed -i 's/^PUBLIC_HOST=.*/PUBLIC_HOST=203.0.113.10/; s/^HTTPS_PORT=.*/HTTPS_PORT=443/' .env
+    run ./install.sh --init-env
+    [ "$status" -eq 0 ]
+    "$cli" compose config --format json | jq -e '
+        [.services.nginx.ports[].published] == ["443"] and (.services.certbot == null)'
+
+    sed -i 's/^PUBLIC_HOST=.*/PUBLIC_HOST=chat.example.test/; s/^TLS_MODE=.*/TLS_MODE=letsencrypt/
+            s/^ACME_EMAIL=.*/ACME_EMAIL=ops@example.test/' .env
+    run ./install.sh --prepare
+    [ "$status" -eq 0 ]
+    "$cli" compose config --format json | jq -e '
+        .services as $s |
+        ($s.nginx.volumes[] | select(.target == "/var/www/certbot")) as $nginx |
+        ($s.certbot.volumes[] | select(.target == "/var/www/certbot")) as $certbot |
+        ([$s.nginx.ports[].published] | sort) == ["443", "80"] and
+        ($s.certbot.ports // []) == [] and $nginx.source == $certbot.source and
+        $nginx.read_only and ($certbot.read_only | not)'
 }
 
 @test "Неполная пара сертификата и ключа сохраняется" {

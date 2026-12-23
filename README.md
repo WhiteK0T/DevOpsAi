@@ -62,7 +62,9 @@ TLS_MODE=selfsigned
 ACME_EMAIL=
 CERT_DIR=./certs
 CERT_ARCHIVE=
+COMPOSE_FILE=compose.yaml
 COMPOSE_PROFILES=
+CERTBOT_UID=
 
 POSTGRES_ADMIN_PASSWORD=
 POSTGRES_PASSWORD=
@@ -95,7 +97,7 @@ ACME_EMAIL=
 
 ### VPS с доменом
 
-Направьте домен на VPS и откройте TCP-порты 80 и 443. Порт 80 должен быть свободен для Certbot. В `PUBLIC_HOST` впишите свой домен, в `ACME_EMAIL` — контактную почту для Let's Encrypt.
+Направьте A-запись домена на IPv4 VPS. Откройте TCP-порты 80 и 443 для Nginx. В `PUBLIC_HOST` впишите свой домен, в `ACME_EMAIL` — контактную почту для Let's Encrypt.
 
 ```dotenv
 LISTEN_IP=0.0.0.0
@@ -105,7 +107,15 @@ TLS_MODE=letsencrypt
 ACME_EMAIL=ops@example.org
 ```
 
-Для нового сертификата Certbot проверяет необходимость продления каждые 12 часов. Если сертификат уже есть, укажите в `CERT_DIR` каталог с `fullchain.pem` и `privkey.pem`. Скрипт проверит файлы без перезаписи. Если ключ доступен только root, запускайте стенд из сессии `sudo -i`.
+Установщик добавит [compose.domain.yaml](compose.domain.yaml) в `COMPOSE_FILE` в `.env`. Дальше достаточно обычного `docker compose up -d`. Локально и на VPS с IP используется только [compose.yaml](compose.yaml).
+
+При первом выпуске Nginx временно обслуживает [HTTP](nginx/http.conf.template). Certbot записывает файл проверки в общую папку `.letsencrypt/webroot`. После выпуска тот же сервис Nginx принимает HTTPS на порту 443. Для обычных HTTP-запросов он возвращает 308 с сохранением пути и параметров. В API сразу используйте HTTPS, чтобы не передать ключ по HTTP.
+
+Certbot проверяет срок каждые 12 часов. После успешного продления Nginx проверяет конфигурацию и перечитывает сертификат в течение 30 секунд. Проверить работу можно через `docker compose logs certbot nginx`.
+
+Если сертификат уже есть, укажите в `CERT_DIR` каталог с `fullchain.pem` и `privkey.pem`. Скрипт проверит файлы без перезаписи. Если ключ доступен только root, запускайте стенд из сессии `sudo -i`.
+
+**Если системный Certbot использует `standalone`**, установщик остановится и покажет файл из `/etc/letsencrypt/renewal/`. Этот режим требует свободного порта 80 даже при продлении другого домена. Вручную настройте совместимый способ продления и проверьте его через `sudo certbot renew --dry-run`. Для старых сертификатов самого проекта в `.letsencrypt/` переход на `webroot` произойдёт при следующем продлении.
 
 После правки `.env` выполните `./install.sh` или запустите сервисы вручную.
 

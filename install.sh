@@ -48,8 +48,9 @@ sudo apt-get update && sudo apt-get install -y ${missing[*]}"
 # Проверяет наличие файлов, которые нужны для запуска и обслуживания стенда.
 is_project() {
     local file
-    for file in install.sh compose.yaml .env.example litellm/config.yaml \
-                nginx/{default.conf,watch-cert.sh} scripts/{keys.py,keys.sh,postgres.sh,renew.sh} \
+    for file in install.sh compose.yaml compose.domain.yaml .env.example litellm/config.yaml \
+                nginx/{default.conf,http.conf.template,bootstrap.conf,watch-cert.sh} \
+                scripts/{keys.py,keys.sh,postgres.sh,renew.sh} \
                 scripts/{backup.sh,restore.sh,test.sh} mcp/{Dockerfile,requirements.txt,connect.py} \
                 mcp/app/{server,tools,documents}.py; do
         [[ -s $1/$file && -f $1/$file ]] || return 1
@@ -185,9 +186,10 @@ init_env() {
     generate WEBUI_SECRET_KEY
     generate WEBUI_ADMIN_PASSWORD
     generate WEBUI_API_KEY sk-
-    # Добавляем настройки MCP и в существующий стенд, сохраняя введённые значения.
+    # Дополняем .env существующего стенда при обновлении.
     local setting uid=$EUID
-    for setting in MCP_DATA_DIR=./data MCP_AUTO_CONNECT=true MCP_TOKEN= MCP_UID=; do
+    for setting in MCP_DATA_DIR=./data MCP_AUTO_CONNECT=true MCP_TOKEN= MCP_UID= \
+                   COMPOSE_FILE=compose.yaml CERTBOT_UID=; do
         if ! grep -q "^${setting%%=*}=" .env; then printf '\n%s\n' "$setting" >> .env; fi
     done
     generate MCP_TOKEN
@@ -197,6 +199,13 @@ init_env() {
         true|false) ;;
         *) fail "Задайте MCP_AUTO_CONNECT=true или false." ;;
     esac
+    # docker compose читает COMPOSE_FILE из .env и при последующем ручном запуске.
+    # Для локального стенда и IP дополнительный порт не публикуется.
+    local files=compose.yaml
+    if valid_domain "$(value PUBLIC_HOST)"; then
+        files+=:compose.domain.yaml
+    fi
+    sed -i "s|^COMPOSE_FILE=.*|COMPOSE_FILE=$files|" .env
     docker compose config --quiet
 }
 
@@ -212,6 +221,42 @@ use_certbot_dir() {
     [[ -d $root/archive/$host ]] || fail "Не найден архив Certbot для $host"
     sed -i "s|^CERT_DIR=.*|CERT_DIR=$root/live/$host|;s|^CERT_ARCHIVE=.*|CERT_ARCHIVE=$root/archive/$host|" .env
 }
+
+# Системный Certbot может занимать порт 80 лишь раз в несколько недель.
+# Проверяем настройки всех доменов на VPS, даже если сейчас порт свободен.
+check_system_certbot() {
+    local dir=/etc/letsencrypt/renewal conf
+    [[ -d $dir ]] || return 0
+    [[ -r $dir && -x $dir ]] || fail "Не удаётся проверить $dir. Повторите запуск с правами на чтение."
+    for conf in "$dir"/*.conf; do
+        [[ -f $conf ]] || continue
+        [[ -r $conf ]] || fail "Не удаётся проверить $conf. Повторите запуск с правами на чтение."
+        if grep -Eq "^[[:space:]]*authenticator[[:space:]]*=[[:space:]]*['\"]?standalone['\"]?([[:space:]#]|$)" "$conf"; then
+            fail "Конфликт порта 80. Системный Certbot использует standalone в $conf.
+Nginx займёт этот порт постоянно. Настройте продление вручную, проверьте его и повторите установку.
+Сертификаты и настройки системного Certbot не изменены."
+        fi
+    done
+}
+
+# Поднимает только Nginx с HTTP-01. После выпуска или ошибки останавливает временную
+# конфигурацию. Обычный compose up пересоздаст тот же сервис с HTTPS и сертификатом.
+issue_certificate() (
+    local host=$1 email=$2
+    mkdir -p ./certs ./.letsencrypt
+    # Внутри общего каталога нет ключей. Файлы проверки должен читать worker Nginx.
+    (umask 022; mkdir -p ./.letsencrypt/webroot)
+    sed -i "s/^CERTBOT_UID=.*/CERTBOT_UID=$EUID/" .env
+    echo "Запрашиваем сертификат Let's Encrypt для $host через HTTP-01."
+    NGINX_SITE=bootstrap.conf docker compose up -d --no-deps --wait --wait-timeout 60 nginx
+    trap 'docker compose stop nginx' EXIT
+    docker compose run --rm --no-deps --entrypoint certbot certbot \
+        certonly --webroot --webroot-path /var/www/certbot \
+        --work-dir /tmp/work --logs-dir /tmp/logs \
+        --non-interactive --agree-tos --email "$email" --cert-name "$host" -d "$host"
+    use_certbot_dir ./.letsencrypt "$host"
+    sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=certbot/' .env
+)
 
 # Ищет настройки продления для каталога и домена в Compose, systemd или cron.
 # Наличие расписания само по себе не подтверждает успешное продление.
@@ -247,6 +292,7 @@ prepare_tls() {
     dir=$(value CERT_DIR)
     [[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $host != *..* ]] || fail "Укажите имя хоста или IPv4 в PUBLIC_HOST."
     [[ -n $dir ]] || fail "Укажите CERT_DIR в .env"
+    if valid_domain "$host"; then check_system_certbot; fi
     if [[ $host =~ ^[0-9.]+$ ]]; then
         san="IP:$host"
         check=-checkip
@@ -266,14 +312,10 @@ prepare_tls() {
         use_certbot_dir ./.letsencrypt "$host"
     elif [[ $mode == letsencrypt && $dir == ./certs ]]; then
         email=$(value ACME_EMAIL)
-        [[ $check == -checkhost && $host == *.* && $email == ?*@?* ]] ||
+        if ! valid_domain "$host" || [[ $email != ?*@?* ]]; then
             fail "Для Let's Encrypt укажите доменное имя в PUBLIC_HOST и адрес ACME_EMAIL."
-        echo "Запрашиваем сертификат Let's Encrypt для $host через HTTP-01."
-        docker compose run --rm --no-deps --service-ports --entrypoint certbot certbot \
-            certonly --standalone --non-interactive --agree-tos --email "$email" \
-            --cert-name "$host" -d "$host"
-        use_certbot_dir ./.letsencrypt "$host"
-        sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=certbot/' .env
+        fi
+        issue_certificate "$host" "$email"
     elif [[ $mode == selfsigned && $dir == ./certs ]]; then
         mkdir -p "$dir"
         echo "Создаём самоподписанный сертификат для $host на 365 дней."
@@ -334,6 +376,11 @@ start_services() {
         docker compose exec -T ollama ollama pull qwen2.5:0.5b
     fi
     scripts/keys.sh init
+    # В прежней версии порт 80 публиковал Certbot. Освобождаем его до запуска
+    # Nginx только в том случае, если старый контейнер этого проекта ещё работает.
+    if [[ $(value COMPOSE_PROFILES) == certbot && -n $(docker compose port certbot 80 2>/dev/null || true) ]]; then
+        docker compose stop certbot
+    fi
     docker compose up -d --wait --wait-timeout 240
     docker compose exec -T nginx nginx -t
     connect_mcp

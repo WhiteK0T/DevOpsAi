@@ -1,0 +1,41 @@
+# Дополнение для VPS с доменом. install.sh подключает его через COMPOSE_FILE в .env.
+services:
+  nginx:
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?}
+      # Подставляем только домен. $uri и $request_uri обработает сам Nginx.
+      NGINX_ENVSUBST_FILTER: '^PUBLIC_HOST$$'
+    ports:
+      - "${LISTEN_IP:-127.0.0.1}:80:80"
+    volumes:
+      # Compose заменяет монтирование по пути назначения, сохраняя один сервис Nginx.
+      - ./nginx/${NGINX_SITE:-default.conf}:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/http.conf.template:/etc/nginx/templates/http.conf.template:ro
+      - ./.letsencrypt/webroot:/var/www/certbot:ro
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  certbot:
+    image: certbot/certbot:v5.12.1
+    profiles: [certbot]
+    restart: unless-stopped
+    # Владельцу файлов на хосте нужен доступ для проверки ключа при повторной установке.
+    user: "${CERTBOT_UID:-0}"
+    entrypoint: ["/bin/sh", "/renew.sh"]
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?}
+    volumes:
+      - ./scripts/renew.sh:/renew.sh:ro
+      - ./.letsencrypt:/etc/letsencrypt
+      - ./.letsencrypt/webroot:/var/www/certbot
+    depends_on:
+      nginx:
+        condition: service_healthy
+    networks: [acme]
+
+networks:
+  acme:

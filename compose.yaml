@@ -133,20 +133,6 @@ services:
       retries: 12
     networks: [inference]
 
-  certbot:
-    image: certbot/certbot:v5.12.1
-    profiles: [certbot]
-    restart: unless-stopped
-    entrypoint: ["/bin/sh", "/renew.sh"]
-    environment:
-      PUBLIC_HOST: ${PUBLIC_HOST:?}
-    ports:
-      - "80:80"
-    volumes:
-      - ./scripts/renew.sh:/renew.sh:ro
-      - ./.letsencrypt:/etc/letsencrypt
-    networks: [acme]
-
 networks:
   frontend:
   documents:
@@ -154,7 +140,6 @@ networks:
   database:
     internal: true
   inference:
-  acme:
 
 volumes:
   webui_data:

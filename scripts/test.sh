@@ -46,6 +46,18 @@ check() {
 }
 
 check 200 / ''
+# На доменном VPS проверяем редирект без ключей и исключение для проверки HTTP-01.
+# curl не следует за редиректом, чтобы можно было сверить код и полный адрес.
+if [[ $(sed -n 's/^COMPOSE_FILE=//p' .env) == compose.yaml:compose.domain.yaml ]]; then
+    address="http://$host"
+    options=(--silent --show-error --noproxy '*' --max-time 10 --resolve "$host:80:$ip" --output /dev/null)
+    path='/check/path?one=1&two=2'
+    result=$(curl "${options[@]}" -w '%{http_code} %{redirect_url}' "$address$path")
+    [[ $result == "308 https://$host$path" ]] || { echo "Неожиданный HTTP-редирект $result" >&2; exit 1; }
+    status=$(curl "${options[@]}" -w '%{http_code}' "$address/.well-known/acme-challenge/test-missing")
+    [[ $status == 404 ]] || { echo "Для отсутствующего токена HTTP-01 получен HTTP $status" >&2; exit 1; }
+    echo "HTTP → HTTPS — 308, неизвестный токен ACME — 404"
+fi
 for path in /ui /key/generate /team/list /health /docs /openapi.json; do
     check 404 "$path" ''
 done
